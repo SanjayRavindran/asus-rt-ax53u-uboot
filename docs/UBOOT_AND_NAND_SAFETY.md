@@ -1,6 +1,6 @@
 # ASUS RT-AX53U Custom U-Boot `v2026.10` & NAND/NMBM Safety Reference
 
-> **Status:** **LIVE FLASHED on `192.168.1.78` (`mtd0` + `mtd1`).** Hardened & tuned U-Boot `v2026.10` (`2026.10-g9444c2c129ce`, **101 commands** vs factory's 51) passed dual Unicorn simulations, the 10-test intense RAM-boot battery (plus manual cold power-cycle), zero-bitflip `ax53uuboot` flash, `saveenv` (`LE CRC32=0x5a0c1d54`), and unattended boot into OpenWrt `25.12.6` (`fw_printenv` OK).
+> **Status:** **LIVE on OpenWrt `25.12.7` (`r33553-be3d18fc70`, Linux `6.12.122`) + U-Boot `v2026.10` (`2026.10-g9444c2c129ce`, `mtd0` + `mtd1`).** Hardened & tuned U-Boot (**101 commands** vs factory's 51) passed dual Unicorn simulations, the 10-test intense RAM-boot battery (plus manual cold power-cycle), zero-bitflip `ax53uuboot` flash, `saveenv` (`LE CRC32=0x5a0c1d54`), unattended boot, and live `owut`/`sysupgrade` upgrade from `25.12.6` → `25.12.7` (`71.5 s`, UART detached, `fw_printenv` OK, all 9 `ax53u-leds` files preserved).
 
 ## 1. Flash Architecture (128 MiB Parallel SLC NAND + MediaTek NMBM)
 - **Chip:** `AMD/Spansion S34ML01G2` (`2048 B` page, `64 B` OOB, `128 KiB` PEB, 4-bit HW ECC, `bitflip_threshold=3`, `NFI_FDM_SIZE=8`).
@@ -88,4 +88,5 @@ Full env file: [uboot/env_rt_ax53u.txt](file:///c:/Users/Sanjay/Documents/AI%20P
   - `ax53uuboot 0x84000000 0x50f8a`: `OK! VERIFIED 331658 B @0x00000000 CRC32=0x57f62e06` (**0 bitflips**); independent `mtd read` SHA-256 `5e1219da…82fa5`.
   - `setenv bootcount 0; saveenv`: `LE CRC32=0x5a0c1d54`; full `/dev/mtd0` SHA-256 = `4bb017f3d24ff870ef22638c322facc8fdade135eda00bf34643d57ce0204b55`, `/dev/mtd1` = `0708162bfdc10a4eaff36bb38d2d2443a461f82a8259600d0149ead66e621c35`.
   - Unattended `reset`: `U-Boot SPL 2026.10-g9444c2c129ce` → Stage 2 (`319 ms`) → NMBM (`51 ms`) → `Loading Environment from NMBM... OK` → `ax53uboot` (`2,153 ms`, `1,508 KiB/s`) → OpenWrt `25.12.6` (SSH `43.6 s`, `fw_printenv` OK, `0` NAND/UBI errors).
+  - Live `owut`/`sysupgrade` `25.12.6` → `25.12.7` (`r33553-be3d18fc70`, Linux `6.12.122`, `71.5 s`, UART detached): `mtd0`/`mtd1`/`mtd3`/`mtd4` unchanged, `fw_printenv` OK, `owut check` up-to-date, `ubi0` `0` bad/`0` corrupted, all **9** `ax53u-leds` files survived.
 - **Env image:** `u-boot-env-rt-ax53u-128k.bin` (`131,072 B`), LE CRC32 `0x09ed503f`, SHA-256 `13cba32f94998f71807bd7e96ecf51d6e8c46965ece1ad3b5498b87cfb29c1dc`.

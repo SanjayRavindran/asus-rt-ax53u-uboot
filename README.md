@@ -1,6 +1,6 @@
 # ASUS RT-AX53U (192.168.1.78) — Full NAND Backup & Custom U-Boot v2026.10
 
-> **Status:** **LIVE FLASHED on `192.168.1.78` (`mtd0` + `mtd1`).** Backup verified & hardened/tuned U-Boot `v2026.10` (`g9444c2c129ce`, 5 commits, **101 commands** vs factory's 51) passed the 10-test intense RAM-boot battery (9/9 executed + cold power-cycle verified; Atorch relay skipped to avoid self-powered Wi-Fi deadlock), flashed cleanly with zero bitflips via `ax53uuboot`, saved clean env via `saveenv`, and rebooted unattended into OpenWrt `25.12.6`. Standalone `ax53u-leds` add-on with **forced 19:00–07:00 IST blackout** is live on `192.168.1.78`.  
+> **Status:** **LIVE on OpenWrt `25.12.7` (`r33553-be3d18fc70`, Linux `6.12.122`) + custom U-Boot `v2026.10` (`g9444c2c129ce`, `mtd0` + `mtd1`).** Upgraded cleanly via `owut` + `sysupgrade` (no UART needed; `71.5 s` round-trip). All **9** `ax53u-leds` files (with **forced 19:00–07:00 IST blackout**) survived `sysupgrade` intact, `fw_printenv` OK, `mtd0`/`mtd1`/`mtd3`/`mtd4` verified unchanged.  
 > **Live `mtd0`:** `head -c 331658 /dev/mtd0 | sha256sum` = `5e1219da24f1314deceed3f2daff2750f699b06ba0be80b15388b3a392e82fa5` (full `512 KiB`: `4bb017f3d24ff870ef22638c322facc8fdade135eda00bf34643d57ce0204b55`).  
 > **Live `mtd1`:** `sha256sum /dev/mtd1` = `0708162bfdc10a4eaff36bb38d2d2443a461f82a8259600d0149ead66e621c35` (LE CRC32 `0x5a0c1d54`, `fw_printenv` OK).  
 > **Stock backup preserved on `.15`:** `mtd0_u-boot.bin` = `e0c84c42ede5e0701e0d6368e6eabecd835ffeacd8cb2e9bf0e23d5382d023a8`.
@@ -18,7 +18,7 @@
 | [skills/asus-rt-ax53u-ops/SKILL.md](file:///c:/Users/Sanjay/Documents/AI%20Projects/Asus%20RT%20AX%2053u/skills/asus-rt-ax53u-ops/SKILL.md) | Operational runbook skill (published to `skills-repo` & local Antigravity skills) |
 
 ## Important Hardware Finding
-`192.168.1.78` (**ASUS RT-AX53U**, MediaTek `MT7621A ver:1 eco:3`, `256 MiB` DDR3, OpenWrt `25.12.6` `ramips/mt7621` `mipsel_24kc`, MAC `50:eb:f6:83:9d:40`) does **not** use SPI-NOR flash. It uses **128 MiB parallel SLC NAND** (`AMD/Spansion S34ML01G2`, `2048 B` page, `64 B` OOB, `128 KiB` eraseblock, 4-bit HW ECC) managed by **MediaTek NMBM** (management region blocks `960..1023`, `0x07800000..0x08000000`, `0` bad blocks).
+`192.168.1.78` (**ASUS RT-AX53U**, MediaTek `MT7621A ver:1 eco:3`, `256 MiB` DDR3, OpenWrt `25.12.7` `ramips/mt7621` `mipsel_24kc`, upgraded from `25.12.6`, MAC `50:eb:f6:83:9d:40`) does **not** use SPI-NOR flash. It uses **128 MiB parallel SLC NAND** (`AMD/Spansion S34ML01G2`, `2048 B` page, `64 B` OOB, `128 KiB` eraseblock, 4-bit HW ECC) managed by **MediaTek NMBM** (management region blocks `960..1023`, `0x07800000..0x08000000`, `0` bad blocks).
 
 ## 1. Verified Read-Only NAND Backup (`.15`)
 Location on `ubuntu-mcp` (`192.168.1.15`): `/home/zero/asus_rt_ax53u_nand_backup_20261229/` (`chmod 444` on all `.bin` and `.tar.gz` files).
@@ -108,6 +108,12 @@ Flashed from RAM-booted `v2026.10-g9444c2c129ce` over `h61` UART (`115200 8N1`) 
   - `Loading Environment from NMBM... OK` (zero bad CRC warning)
   - `ax53uboot: read 3326228 B in 2153 ms (1508 KiB/s)` → `Linux 6.12.112` (OpenWrt `25.12.6`)
   - SSH online in **`43.6 s`**; `lan1`/`br-lan`/`phy0-ap0`/`phy0-ap1` UP; `ubi0` `368` good / `0` bad / `0` corrupted PEBs; `ax53u-led` auto-restored daytime `hw` mode (`ist=12:22`).
+
+### OpenWrt `25.12.7` Upgrade Verification (`2026-12-29`, UART Detached)
+- **Pre-upgrade backup (`.15`):** `/home/zero/asus_rt_ax53u_nand_backup_20261229/sysupgrade_config_backup_pre_25.12.7.tar.gz` (`19K`, SHA-256 `4465fc2253a8559e98d7555a9b2e546db4490170846b5e0cdfaeb34488083791`).
+- **ASU build & pre-flash check:** `owut download` built `25.12.7 r33553-be3d18fc70` (Linux `6.12.122`, `7.8M`, SHA-256 `b1fba0216c65ffe18098e9d8c4df8e6ee14686fc11f16fa22c4924a37bcc54bb`, `74 s`); `sysupgrade -T` passed; extracted kernel uImage verified (`magic=0x27051956`, `3,342,420 B`, `load=ep=0x80001000`, `LZMA`).
+- **Upgrade & boot:** `sysupgrade -v /tmp/firmware.bin` back online in **`71.5 s`**; `owut check` reports **"All packages are up-to-date"**.
+- **Stack verification:** `mtd0` (`5e1219da…82fa5` head, `4bb017f3…4b55` full), `mtd1` (`0708162b…21c35`), `mtd3==mtd4` (`b4d18121…49c63`) unchanged; `fw_printenv` OK; `ubi0` `368` good / `0` bad / `0` corrupted PEBs; `lan1`/`br-lan`/`phy0-ap0`/`phy0-ap1` UP (`atorch-gr2pws` reconnected `-38 dBm`, `relay_state=on`, `3.77 W`); pings & DNS OK; LuCI HTTPS serves `AX53U | Overview`; all **9** `ax53u-leds` files survived (`ubus` JSON OK, `procd` triggers OK, `crond` active, `wan` `on`↔`hw` test passed).
 
 ## 7. Standalone `ax53u-leds` Add-On (Installed & Verified Live)
 Zero-kernel-patch, sysupgrade-independent userspace add-on exposing the **MT7530 internal Gigabit PHY Ethernet LEDs** (`wan`/`phy0`, `lan1`/`phy1`, `lan2`/`phy2`, `lan3`/`phy3`) plus optional Power LED & unified Stealth control on unmodified official OpenWrt `25.12.x`.

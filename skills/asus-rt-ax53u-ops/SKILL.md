@@ -5,10 +5,10 @@ description: Operate, back up, upgrade official OpenWrt 25.12.x, manage standalo
 
 # ASUS RT-AX53U Operations, LEDs & U-Boot v2026.10 Runbook
 
-Operational reference for the **ASUS RT-AX53U** core AP (`192.168.1.78`, `ax53u`, factory MAC `50:eb:f6:83:9d:40`, MediaTek `MT7621A ver:1 eco:3`, `MIPS 1004Kc`, `256 MiB` DDR3-1200, `128 MiB` `AMD/Spansion S34ML01G2` parallel SLC NAND with **MediaTek NMBM**, `MT7530` MCM switch, `MT7915` AX1800 Wi-Fi), running unmodified official **OpenWrt `25.12.6`** (`r33311-981c978eff`, `ramips/mt7621`, `mipsel_24kc`, Linux `6.12.112`, `apk`).
+Operational reference for the **ASUS RT-AX53U** core AP (`192.168.1.78`, `ax53u`, factory MAC `50:eb:f6:83:9d:40`, MediaTek `MT7621A ver:1 eco:3`, `MIPS 1004Kc`, `256 MiB` DDR3-1200, `128 MiB` `AMD/Spansion S34ML01G2` parallel SLC NAND with **MediaTek NMBM**, `MT7530` MCM switch, `MT7915` AX1800 Wi-Fi), running unmodified official **OpenWrt `25.12.7`** (`r33553-be3d18fc70`, `ramips/mt7621`, `mipsel_24kc`, Linux `6.12.122`, `apk`, upgraded via `owut` from `25.12.6`).
 
 - **Live Add-On:** Standalone zero-kernel-patch **`ax53u-leds`** (MT7530 Port LEDs + LuCI + unconditional `19:00–07:00 IST` blackout, persisted via `/etc/sysupgrade.conf`).
-- **Live Bootloader (Flashed `2026-12-29`):** Hardened & ONFI Mode 1 tuned **U-Boot `v2026.10`** (`2026.10-g9444c2c129ce`, 5 commits on `bdc266ce`, **101 commands** vs factory `2018.09`'s 51) is **LIVE on `mtd0` + `mtd1`**. Verified zero-bitflip `ax53uuboot` flash (`CRC32=0x57f62e06`, head `331,658 B` SHA-256 `5e1219da…82fa5`), `saveenv` (`LE CRC32=0x5a0c1d54`, `fw_printenv` OK), unattended boot (`SPL` → Stage 2 `319 ms` → NMBM `51 ms` → OpenWrt `25.12.6`, SSH `43.6 s`), and 10-test intense RAM-boot battery (note: never power-cycle `ax53u` via `atorch-gr2pws` `.24` — it connects over `ax53u`'s own `phy0-ap1` `WiFi_IoT`!).
+- **Live Bootloader (Flashed `2026-12-29`):** Hardened & ONFI Mode 1 tuned **U-Boot `v2026.10`** (`2026.10-g9444c2c129ce`, 5 commits on `bdc266ce`, **101 commands** vs factory `2018.09`'s 51) is **LIVE on `mtd0` + `mtd1`**. Verified zero-bitflip `ax53uuboot` flash (`CRC32=0x57f62e06`, head `331,658 B` SHA-256 `5e1219da…82fa5`), `saveenv` (`LE CRC32=0x5a0c1d54`, `fw_printenv` OK), unattended boot (`SPL` → Stage 2 `319 ms` → NMBM `51 ms` → OpenWrt), and live `owut`/`sysupgrade` `25.12.6` → `25.12.7` (`71.5 s`, UART detached, all 9 `ax53u-leds` files survived). Note: never power-cycle `ax53u` via `atorch-gr2pws` `.24` — it connects over `ax53u`'s own `phy0-ap1` `WiFi_IoT`!
 - **GitHub Repository:** `https://github.com/SanjayRavindran/asus-rt-ax53u-uboot` (pushed from `.15`).
 - **Verified `.15` Paths (`ubuntu-mcp`, `192.168.1.15`):**
   - Full read-only NAND backup: `/home/zero/asus_rt_ax53u_nand_backup_20261229/` (`chmod 444` on `.bin`/`.tar.gz`)
@@ -42,7 +42,7 @@ Flash: `AMD/Spansion S34ML01G2` (`2048 B` page, `64 B` OOB, `128 KiB` PEB, 4-bit
 | `mtd2` `nvram` | `0x0e0000..0x1e0000` | `1 MiB` | Stock ASUS NVRAM | Preserve |
 | `mtd3` `factory` | `0x1e0000..0x2e0000` | `1 MiB` | RF cal + MAC `50:eb:f6:83:9d:40` (`+0x04`) | **PROTECTED** |
 | `mtd4` `factory2` | `0x2e0000..0x3e0000` | `1 MiB` | Mirror of `mtd3` (`CRC32=0x0a7f6a60`) | **PROTECTED** |
-| `mtd5` `firmware` | `0x3e0000..0x35e0000` | `50 MiB` | OpenWrt `25.12.6` (`mtd6` + `mtd7`) | Sysupgrade/TFTP |
+| `mtd5` `firmware` | `0x3e0000..0x35e0000` | `50 MiB` | OpenWrt `25.12.7` (`mtd6` + `mtd7`) | Sysupgrade/TFTP |
 | `mtd6` `kernel` | `0x3e0000..0x7e0000` | `4 MiB` | Legacy MIPS LZMA uImage (`load=ep=0x80001000`) | OS kernel |
 | `mtd7` `ubi` | `0x7e0000..0x35e0000` | `46 MiB` | `ubi0` (`rootfs` `39` LEBs, `rootfs_data` `306` LEBs) | OS rootfs/overlay |
 | `mtd8` `firmware2` | `0x35e0000..0x67e0000` | `50 MiB` | Secondary slot | Backup |
