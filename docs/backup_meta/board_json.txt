@@ -1,0 +1,98 @@
+{
+	"model": {
+		"id": "asus,rt-ax53u",
+		"name": "ASUS RT-AX53U"
+	},
+	"led": {
+		"usb": {
+			"name": "USB",
+			"sysfs": "blue:usb",
+			"type": "usbport",
+			"ports": [
+				"usb1-port2"
+			]
+		},
+		"wlan2g": {
+			"name": "WiFi 2.4GHz",
+			"sysfs": "mt76-phy0",
+			"trigger": "phy0tpt"
+		},
+		"wlan5g": {
+			"name": "WiFi 5GHz",
+			"sysfs": "mt76-phy1",
+			"trigger": "phy1tpt"
+		}
+	},
+	"network": {
+		"lan": {
+			"ports": [
+				"lan1",
+				"lan2",
+				"lan3"
+			],
+			"protocol": "static"
+		},
+		"wan": {
+			"device": "wan",
+			"protocol": "dhcp"
+		}
+	},
+	"system": {
+		"compat_version": "1.1"
+	},
+	"wlan": {
+		"phy0": {
+			"path": "1e140000.pcie/pci0000:00/0000:00:01.0/0000:02:00.0",
+			"info": {
+				"antenna_rx": 3,
+				"antenna_tx": 3,
+				"bands": {
+					"2G": {
+						"ht": true,
+						"he": true,
+						"max_width": 40,
+						"modes": [
+							"NOHT",
+							"HT20",
+							"HE20",
+							"HT40",
+							"HE40"
+						],
+						"default_channel": 1
+					}
+				},
+				"radios": [
+				]
+			}
+		},
+		"phy1": {
+			"path": "1e140000.pcie/pci0000:00/0000:00:01.0/0000:02:00.0+1",
+			"info": {
+				"antenna_rx": 3,
+				"antenna_tx": 3,
+				"bands": {
+					"5G": {
+						"ht": true,
+						"vht": true,
+						"he": true,
+						"max_width": 80,
+						"modes": [
+							"NOHT",
+							"HT20",
+							"VHT20",
+							"HE20",
+							"HT40",
+							"VHT40",
+							"HE40",
+							"VHT80",
+							"HE80"
+						],
+						"default_channel": 36
+					}
+				},
+				"radios": [
+				]
+			}
+		}
+	}
+}

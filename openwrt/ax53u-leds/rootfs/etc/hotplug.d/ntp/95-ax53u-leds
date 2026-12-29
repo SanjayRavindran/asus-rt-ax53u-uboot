@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$ACTION" = "stratum" ] || [ "$ACTION" = "step" ] || exit 0
+[ -x /usr/sbin/ax53u-led ] && /usr/sbin/ax53u-led apply

@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+START=95
+USE_PROCD=1
+
+start_service() {
+	/usr/sbin/ax53u-led apply
+}
+
+service_triggers() {
+	procd_add_reload_trigger "ax53u_leds" "system"
+}
+
+reload_service() {
+	/usr/sbin/ax53u-led apply
+}

@@ -1,0 +1,871 @@
+From fc2c09b502206df05d0a0f8681c4d0a0b3702c68 Mon Sep 17 00:00:00 2001
+From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
+Date: Tue, 29 Dec 2026 00:48:36 +0000
+Subject: [PATCH 3/3] ax53u: harden NAND safety, add ONFI Mode 1 timing,
+ 1004Kc/-O2 tuning, and ax53uhealth
+
+---
+ arch/mips/Kconfig                  |   6 +-
+ arch/mips/Makefile                 |   1 +
+ arch/mips/dts/asus,rt-ax53u.dts    |   2 +-
+ board/asus/rt-ax53u/ax53u_boot.c   | 267 ++++++++++++++++++++++++-----
+ board/asus/rt-ax53u/board.c        |  69 ++++++--
+ configs/asus_rt_ax53u_defconfig    |  14 +-
+ drivers/mtd/nand/raw/mt7621_nand.c |  81 +++++++++
+ env/nmbm.c                         |   9 +-
+ include/configs/asus-rt-ax53u.h    |   6 +-
+ 9 files changed, 397 insertions(+), 58 deletions(-)
+
+diff --git a/arch/mips/Kconfig b/arch/mips/Kconfig
+index 75913d4f..9801f5d0 100644
+--- a/arch/mips/Kconfig
++++ b/arch/mips/Kconfig
+@@ -80,7 +80,8 @@ config ARCH_MTMIPS
+ 	imply DM_SPI
+ 	imply DM_SPI_FLASH
+ 	select LAST_STAGE_INIT
+-	select MIPS_TUNE_24KC
++	select MIPS_TUNE_1004KC if SOC_MT7621
++	select MIPS_TUNE_24KC if !SOC_MT7621
+ 	select OF_CONTROL
+ 	select ROM_EXCEPTION_VECTORS
+ 	select SUPPORTS_CPU_MIPS32_R1
+@@ -496,6 +497,9 @@ config MIPS_TUNE_34KC
+ config MIPS_TUNE_74KC
+ 	bool
+ 
++config MIPS_TUNE_1004KC
++	bool
++
+ config MIPS_TUNE_OCTEON3
+ 	bool
+ 
+diff --git a/arch/mips/Makefile b/arch/mips/Makefile
+index 453c7885..24ccf3d0 100644
+--- a/arch/mips/Makefile
++++ b/arch/mips/Makefile
+@@ -42,6 +42,7 @@ tune-$(CONFIG_MIPS_TUNE_14KC) += -mtune=14kc
+ tune-$(CONFIG_MIPS_TUNE_24KC) += -mtune=24kc
+ tune-$(CONFIG_MIPS_TUNE_34KC) += -mtune=34kc
+ tune-$(CONFIG_MIPS_TUNE_74KC) += -mtune=74kc
++tune-$(CONFIG_MIPS_TUNE_1004KC) += -mtune=1004kc
+ tune-${CONFIG_MIPS_TUNE_OCTEON3} += -mtune=octeon2
+ 
+ # Include default header files
+diff --git a/arch/mips/dts/asus,rt-ax53u.dts b/arch/mips/dts/asus,rt-ax53u.dts
+index 739c8bb1..a4d74546 100644
+--- a/arch/mips/dts/asus,rt-ax53u.dts
++++ b/arch/mips/dts/asus,rt-ax53u.dts
+@@ -63,7 +63,7 @@
+ 		};
+ 
+ 		gpios {
+-			groups = "i2c", "uart2", "uart3", "jtag", "wdt";
++			groups = "i2c", "uart2", "uart3", "jtag", "wdt", "pcie reset";
+ 			function = "gpio";
+ 		};
+ 	};
+diff --git a/board/asus/rt-ax53u/ax53u_boot.c b/board/asus/rt-ax53u/ax53u_boot.c
+index c63c1a7f..b174c813 100644
+--- a/board/asus/rt-ax53u/ax53u_boot.c
++++ b/board/asus/rt-ax53u/ax53u_boot.c
+@@ -1,13 +1,19 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * Safe boot, recovery, and flash verification commands for ASUS RT-AX53U:
++ * Safe boot, recovery, health audit, and flash verification for ASUS RT-AX53U:
+  *   - ax53uboot [slot|offset]  : CRC32-verify & boot OpenWrt kernel from nmbm0
+- *   - ax53ubootm <addr>        : CRC32-verify & boot uImage/FIT from RAM
+- *   - ax53urestore <addr> <len>: validate OpenWrt factory.bin (uImage + UBI#)
+- *                                and flash ONLY firmware (0x3e0000..0x35e0000)
+- *                                with streaming 128 KiB readback verify + CRC32
+- *   - ax53uuboot <addr> <len>  : validate MT7621 NAND BootROM image and flash
+- *                                mtd0 (0x0..0x80000) with streaming verify
++ *                                (tolerates -EUCLEAN with warning, reports KiB/s)
++ *   - ax53ubootm [addr]        : CRC32-verify & boot uImage/FIT from RAM
++ *   - ax53urestore <addr> <len>: validate OpenWrt factory.bin (uImage + UBI#),
++ *                                erase FULL 50 MiB firmware (0x3e0000..0x35e0000)
++ *                                to prevent stale UBI PEBs, write + stream-verify
++ *   - ax53uuboot <addr> <len>  : dual-stage validate Stage 1 BootROM SPL AND
++ *                                Stage 2 u-boot-lzma.img, erase full 512 KiB
++ *                                mtd0 (0x0..0x80000), write + strict zero-bitflip
++ *                                verify
++ *   - ax53uhealth              : read-only audit of NFI_ACCCON timing, NAND ECC,
++ *                                NMBM state, factory vs factory2 calibration
++ *                                mirror (128 KiB CRC32), kernel & env headers
+  *   - ax53uled <power|usb> <on|off>
+  *
+  * Protected regions never touched by ax53urestore:
+@@ -19,7 +25,11 @@
+ #include <env.h>
+ #include <image.h>
+ #include <malloc.h>
++#include <mtd.h>
++#include <net.h>
+ #include <time.h>
++#include <asm/io.h>
++#include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/mtd/mtd.h>
+ #include <linux/string.h>
+@@ -39,6 +49,13 @@ extern void ax53u_led_set(int gpio, bool on);
+ #define AX53U_UBOOT_MIN_SIZE		0x00020000U
+ #define AX53U_UBOOT_MAX_SIZE		0x00080000U	/* 512 KiB */
+ 
++#define AX53U_ENV_OFFSET		0x00080000U
++#define AX53U_ENV_SIZE			0x00020000U	/* 128 KiB */
++
++#define AX53U_FACTORY1_OFFSET		0x001e0000U
++#define AX53U_FACTORY2_OFFSET		0x002e0000U
++#define AX53U_FACTORY_AUDIT_LEN		0x00020000U	/* Covers eeprom + MAC + precal */
++
+ #define AX53U_FW1_OFFSET		0x003e0000U
+ #define AX53U_FW2_OFFSET		0x035e0000U
+ #define AX53U_FW_MAX_SIZE		0x03200000U	/* 50 MiB */
+@@ -48,6 +65,10 @@ extern void ax53u_led_set(int gpio, bool on);
+ #define AX53U_FIT_MAGIC			0xd00dfeedU
+ #define AX53U_UBI_MAGIC			0x55424923U	/* "UBI#" */
+ 
++/* MT7621 NFI timing register (125 MHz = 8 ns per cycle) */
++#define MT7621_NFI_ACCCON_REG		0xbe00300cUL
++#define MT7621_NFI_CYCLE_NS		8U
++
+ static struct mtd_info *ax53u_get_nmbm(void)
+ {
+ 	struct mtd_info *mtd = nmbm_mtd_get_upper_by_index(0);
+@@ -98,17 +119,21 @@ static int ax53u_verify_legacy_uimage(const u8 *buf, u32 avail, u32 max_data,
+ }
+ 
+ static int ax53u_nmbm_flash_verify(u32 flash_off, const u8 *src, u32 len,
+-				   u32 max_len, const char *tag)
++				   u32 erase_total_len, u32 max_len,
++				   bool strict_no_bitflip, const char *tag)
+ {
+ 	struct mtd_info *mtd = ax53u_get_nmbm();
+ 	struct erase_info ei;
+-	u32 erase_len = ALIGN(len, AX53U_PEB_SIZE);
++	u32 erase_len = erase_total_len ? ALIGN(erase_total_len, AX53U_PEB_SIZE)
++					: ALIGN(len, AX53U_PEB_SIZE);
+ 	u32 write_len = ALIGN(len, AX53U_PAGE_SIZE);
+ 	u32 off, chunk, c_rb = 0;
+ 	size_t retlen = 0;
+ 	u8 *rbuf, *pbuf = NULL;
+ 	const u8 *wptr = src;
++	bool saw_bitflip = false;
+ 	int ret = CMD_RET_FAILURE;
++	int mret;
+ 
+ 	if (!mtd)
+ 		return CMD_RET_FAILURE;
+@@ -116,8 +141,9 @@ static int ax53u_nmbm_flash_verify(u32 flash_off, const u8 *src, u32 len,
+ 		printf("%s: offset 0x%08x not 128 KiB aligned\n", tag, flash_off);
+ 		return CMD_RET_FAILURE;
+ 	}
+-	if (erase_len > max_len) {
+-		printf("%s: erase 0x%x > max 0x%x\n", tag, erase_len, max_len);
++	if (ALIGN(len, AX53U_PEB_SIZE) > erase_len || erase_len > max_len) {
++		printf("%s: size error (len=0x%x erase=0x%x max=0x%x)\n",
++		       tag, len, erase_len, max_len);
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+@@ -127,7 +153,6 @@ static int ax53u_nmbm_flash_verify(u32 flash_off, const u8 *src, u32 len,
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+-	/* Pad tail to NAND page boundary with 0xFF when needed */
+ 	if (write_len != len) {
+ 		pbuf = malloc(AX53U_PAGE_SIZE);
+ 		if (!pbuf) {
+@@ -136,8 +161,8 @@ static int ax53u_nmbm_flash_verify(u32 flash_off, const u8 *src, u32 len,
+ 		}
+ 	}
+ 
+-	printf("%s: erasing nmbm0 @0x%08x len 0x%x...\n",
+-	       tag, flash_off, erase_len);
++	printf("%s: erasing nmbm0 @0x%08x len 0x%x (%u MiB)...\n",
++	       tag, flash_off, erase_len, erase_len / (1024 * 1024));
+ 	memset(&ei, 0, sizeof(ei));
+ 	ei.mtd = mtd;
+ 	ei.addr = flash_off;
+@@ -183,16 +208,31 @@ static int ax53u_nmbm_flash_verify(u32 flash_off, const u8 *src, u32 len,
+ 	for (off = 0; off < len; off += chunk) {
+ 		chunk = min((u32)AX53U_PEB_SIZE, len - off);
+ 		retlen = 0;
+-		if (mtd_read(mtd, flash_off + off, chunk, &retlen, rbuf) ||
+-		    retlen != chunk || memcmp(src + off, rbuf, chunk)) {
+-			printf("%s: VERIFY FAILED @0x%08x\n", tag, flash_off + off);
++		mret = mtd_read(mtd, flash_off + off, chunk, &retlen, rbuf);
++		if (mtd_is_bitflip(mret)) {
++			if (strict_no_bitflip) {
++				printf("%s: VERIFY FAILED: bitflip on fresh block @0x%08x\n",
++				       tag, flash_off + off);
++				goto out;
++			}
++			saw_bitflip = true;
++			printf("%s: WARNING: corrected bitflip on fresh block @0x%08x\n",
++			       tag, flash_off + off);
++		} else if (mret) {
++			printf("%s: VERIFY READ ERROR (%d) @0x%08x\n",
++			       tag, mret, flash_off + off);
++			goto out;
++		}
++		if (retlen != chunk || memcmp(src + off, rbuf, chunk)) {
++			printf("%s: VERIFY MISMATCH @0x%08x\n", tag, flash_off + off);
+ 			goto out;
+ 		}
+ 		c_rb = crc32(c_rb, rbuf, chunk);
+ 	}
+ 
+-	printf("%s: OK! VERIFIED %u B @0x%08x CRC32=0x%08x\n",
+-	       tag, len, flash_off, c_rb);
++	printf("%s: OK! VERIFIED %u B @0x%08x CRC32=0x%08x%s\n",
++	       tag, len, flash_off, c_rb,
++	       saw_bitflip ? " (WITH BITFLIP WARNING)" : "");
+ 	ret = CMD_RET_SUCCESS;
+ out:
+ 	free(pbuf);
+@@ -239,9 +279,11 @@ static int do_ax53uboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	struct mtd_info *mtd = ax53u_get_nmbm();
+ 	u32 off = AX53U_FW1_OFFSET;
+ 	u8 hdr_buf[64];
+-	u32 magic, total_size;
++	u32 magic, total_size, kbps = 0;
+ 	size_t retlen = 0;
+ 	ulong t0, dt_ms;
++	int mret;
++	bool saw_bitflip = false;
+ 	u8 *dest = (u8 *)AX53U_LOAD_ADDR;
+ 
+ 	if (!mtd)
+@@ -263,9 +305,16 @@ static int do_ax53uboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	}
+ 
+ 	t0 = get_timer(0);
+-	if (mtd_read(mtd, off, sizeof(hdr_buf), &retlen, hdr_buf) ||
+-	    retlen != sizeof(hdr_buf)) {
+-		printf("ax53uboot: header read failed @0x%08x\n", off);
++	mret = mtd_read(mtd, off, sizeof(hdr_buf), &retlen, hdr_buf);
++	if (mtd_is_bitflip(mret)) {
++		saw_bitflip = true;
++	} else if (mret) {
++		printf("ax53uboot: header read failed (%d) @0x%08x\n", mret, off);
++		return CMD_RET_FAILURE;
++	}
++	if (retlen != sizeof(hdr_buf)) {
++		printf("ax53uboot: short header read (%zu/64) @0x%08x\n",
++		       retlen, off);
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+@@ -295,14 +344,26 @@ static int do_ax53uboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	printf("ax53uboot: reading %u B from nmbm0 @0x%08x -> 0x%08lx...\n",
+ 	       total_size, off, AX53U_LOAD_ADDR);
+ 	retlen = 0;
+-	if (mtd_read(mtd, off, total_size, &retlen, dest) ||
+-	    retlen != total_size) {
+-		printf("ax53uboot: payload read failed (%zu/%u)\n",
++	mret = mtd_read(mtd, off, total_size, &retlen, dest);
++	if (mtd_is_bitflip(mret)) {
++		saw_bitflip = true;
++	} else if (mret) {
++		printf("ax53uboot: payload read failed (%d, %zu/%u)\n",
++		       mret, retlen, total_size);
++		return CMD_RET_FAILURE;
++	}
++	if (retlen != total_size) {
++		printf("ax53uboot: short payload read (%zu/%u)\n",
+ 		       retlen, total_size);
+ 		return CMD_RET_FAILURE;
+ 	}
+ 	dt_ms = get_timer(t0);
+-	printf("ax53uboot: read %u B in %lu ms\n", total_size, dt_ms);
++	if (dt_ms)
++		kbps = (u32)(((u64)total_size * 1000ULL) / ((u64)dt_ms * 1024ULL));
++	printf("ax53uboot: read %u B in %lu ms (%u KiB/s)\n",
++	       total_size, dt_ms, kbps);
++	if (saw_bitflip)
++		printf("ax53uboot: WARNING: correctable NAND bitflips reached threshold during kernel read\n");
+ 
+ 	return ax53u_boot_from_ram(AX53U_LOAD_ADDR);
+ }
+@@ -338,14 +399,12 @@ static int do_ax53urestore(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+-	/* Verify kernel uImage at offset 0x0 (fits inside 4 MiB kernel partition) */
+ 	if (ax53u_verify_legacy_uimage(buf, AX53U_KERNEL_MAX_SIZE,
+ 				       AX53U_KERNEL_MAX_SIZE - sizeof(hdr),
+ 				       &hdr))
+ 		return CMD_RET_FAILURE;
+ 	ksize = sizeof(hdr) + be32_to_cpu(hdr.ih_size);
+ 
+-	/* Verify UBI# magic at offset 0x400000 */
+ 	ubi_magic = be32_to_cpu(*(const u32 *)(buf + AX53U_KERNEL_MAX_SIZE));
+ 	if (ubi_magic != AX53U_UBI_MAGIC) {
+ 		printf("ax53urestore: missing 'UBI#' @+0x%x (got 0x%08x)\n",
+@@ -355,17 +414,19 @@ static int do_ax53urestore(struct cmd_tbl *cmdtp, int flag, int argc,
+ 
+ 	printf("ax53urestore: validated OpenWrt factory.bin (kernel %u B + UBI %u B)\n",
+ 	       ksize, len - AX53U_KERNEL_MAX_SIZE);
++	/* Erase FULL 50 MiB firmware partition to prevent stale UBI PEBs */
+ 	return ax53u_nmbm_flash_verify(AX53U_FW1_OFFSET, buf, len,
+-				       AX53U_FW_MAX_SIZE, "ax53urestore");
++				       AX53U_FW_MAX_SIZE, AX53U_FW_MAX_SIZE,
++				       false, "ax53urestore");
+ }
+ 
+ static int do_ax53uuboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 			 char *const argv[])
+ {
+ 	ulong addr;
+-	u32 len, spl_size;
++	u32 len, spl_size, uboot_off, uboot_size;
+ 	const u8 *buf;
+-	struct legacy_img_hdr hdr;
++	struct legacy_img_hdr hdr, hdr2;
+ 
+ 	if (argc < 3)
+ 		return CMD_RET_USAGE;
+@@ -380,7 +441,7 @@ static int do_ax53uuboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 		return CMD_RET_FAILURE;
+ 	}
+ 
+-	/* Verify MT7621 NAND BootROM SPL header at offset 0 */
++	/* Stage 1: validate MT7621 NAND BootROM SPL header at offset 0 */
+ 	if (ax53u_verify_legacy_uimage(buf, len, len - sizeof(hdr), &hdr))
+ 		return CMD_RET_FAILURE;
+ 	if (strncmp((const char *)hdr.ih_name, "MT7621 NAND", 11) != 0) {
+@@ -390,15 +451,139 @@ static int do_ax53uuboot(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	}
+ 	if (be32_to_cpu(hdr.ih_load) != 0x80100000U ||
+ 	    be32_to_cpu(hdr.ih_ep) != 0x80100000U) {
+-		printf("ax53uuboot: unexpected load/ep 0x%08x/0x%08x\n",
++		printf("ax53uuboot: unexpected Stage1 load/ep 0x%08x/0x%08x\n",
+ 		       be32_to_cpu(hdr.ih_load), be32_to_cpu(hdr.ih_ep));
+ 		return CMD_RET_FAILURE;
+ 	}
+ 	spl_size = sizeof(hdr) + be32_to_cpu(hdr.ih_size);
+-	printf("ax53uuboot: validated MT7621 NAND image (SPL %u B, total %u B)\n",
+-	       spl_size, len);
++
++	/* Stage 2: validate U-Boot LZMA uImage at ALIGN(spl_size, 4096) */
++	uboot_off = ALIGN(spl_size, 0x1000U);
++	if (uboot_off + sizeof(hdr2) > len) {
++		printf("ax53uuboot: Stage2 offset 0x%x past image end 0x%x\n",
++		       uboot_off, len);
++		return CMD_RET_FAILURE;
++	}
++	if (ax53u_verify_legacy_uimage(buf + uboot_off, len - uboot_off,
++				       len - uboot_off - sizeof(hdr2), &hdr2)) {
++		printf("ax53uuboot: Stage2 U-Boot image invalid @0x%x\n", uboot_off);
++		return CMD_RET_FAILURE;
++	}
++	if (be32_to_cpu(hdr2.ih_load) != 0x80200000U ||
++	    be32_to_cpu(hdr2.ih_ep) != 0x80200000U ||
++	    hdr2.ih_comp != IH_COMP_LZMA) {
++		printf("ax53uuboot: unexpected Stage2 load/ep/comp 0x%08x/0x%08x/%u\n",
++		       be32_to_cpu(hdr2.ih_load), be32_to_cpu(hdr2.ih_ep),
++		       hdr2.ih_comp);
++		return CMD_RET_FAILURE;
++	}
++	uboot_size = sizeof(hdr2) + be32_to_cpu(hdr2.ih_size);
++
++	printf("ax53uuboot: dual-stage verified! SPL %u B + U-Boot @0x%x %u B (total %u B)\n",
++	       spl_size, uboot_off, uboot_size, len);
+ 	return ax53u_nmbm_flash_verify(AX53U_UBOOT_OFFSET, buf, len,
+-				       AX53U_UBOOT_MAX_SIZE, "ax53uuboot");
++				       AX53U_UBOOT_MAX_SIZE, AX53U_UBOOT_MAX_SIZE,
++				       true, "ax53uuboot");
++}
++
++static int do_ax53uhealth(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	struct mtd_info *lower = get_mtd_device_nm("nand0");
++	struct mtd_info *upper = ax53u_get_nmbm();
++	u32 acccon, poecs, precs, c2r, w2r, wh, wst, rlt, rd_ns;
++	u8 *f1 = NULL, *f2 = NULL;
++	u8 hdr_buf[64];
++	size_t retlen = 0;
++	int r1, r2;
++
++	printf("=== ASUS RT-AX53U Hardware & NAND Health Audit ===\n");
++
++	/* 1. NFI_ACCCON timing */
++	acccon = readl((void __iomem *)MT7621_NFI_ACCCON_REG);
++	poecs = (acccon >> 28) & 0x0f;
++	precs = (acccon >> 22) & 0x3f;
++	c2r   = (acccon >> 16) & 0x3f;
++	w2r   = (acccon >> 12) & 0x0f;
++	wh    = (acccon >> 8)  & 0x0f;
++	wst   = (acccon >> 4)  & 0x0f;
++	rlt   =  acccon        & 0x0f;
++	rd_ns = (wh + 1 + rlt + 1) * MT7621_NFI_CYCLE_NS;
++	printf("NFI_ACCCON : 0x%08x (POECS=%u PRECS=%u C2R=%u W2R=%u WH=%u WST=%u RLT=%u -> ~%u ns/byte @125MHz)\n",
++	       acccon, poecs, precs, c2r, w2r, wh, wst, rlt, rd_ns);
++
++	/* 2. MTD & ECC status */
++	if (!IS_ERR_OR_NULL(lower))
++		printf("nand0      : %llu MiB, peb=%u, page=%u, oob=%u, ecc=%u-bit (thr=%u), corr=%u fail=%u\n",
++		       (unsigned long long)(lower->size >> 20), lower->erasesize,
++		       lower->writesize, lower->oobsize, lower->ecc_strength,
++		       lower->bitflip_threshold, lower->ecc_stats.corrected,
++		       lower->ecc_stats.failed);
++	if (!upper)
++		return CMD_RET_FAILURE;
++	printf("nmbm0      : %llu MiB, ecc_corr=%u ecc_fail=%u\n",
++	       (unsigned long long)(upper->size >> 20),
++	       upper->ecc_stats.corrected, upper->ecc_stats.failed);
++
++	/* 3. NMBM info */
++	nmbm_mtd_print_info("nmbm0");
++
++	/* 4. Factory vs Factory2 mirror audit (128 KiB covers EEPROM + MAC + precal) */
++	f1 = malloc(AX53U_FACTORY_AUDIT_LEN);
++	f2 = malloc(AX53U_FACTORY_AUDIT_LEN);
++	if (f1 && f2) {
++		retlen = 0;
++		r1 = mtd_read(upper, AX53U_FACTORY1_OFFSET,
++			      AX53U_FACTORY_AUDIT_LEN, &retlen, f1);
++		retlen = 0;
++		r2 = mtd_read(upper, AX53U_FACTORY2_OFFSET,
++			      AX53U_FACTORY_AUDIT_LEN, &retlen, f2);
++		if ((r1 && !mtd_is_bitflip(r1)) || (r2 && !mtd_is_bitflip(r2))) {
++			printf("factory    : READ ERROR (r1=%d r2=%d)\n", r1, r2);
++		} else {
++			u32 c1 = crc32(0, f1, AX53U_FACTORY_AUDIT_LEN);
++			u32 c2 = crc32(0, f2, AX53U_FACTORY_AUDIT_LEN);
++			bool eq = (memcmp(f1, f2, AX53U_FACTORY_AUDIT_LEN) == 0);
++
++			printf("factory    : CRC32=0x%08x MAC=%pM%s\n",
++			       c1, f1 + 4, mtd_is_bitflip(r1) ? " [BITFLIP]" : "");
++			printf("factory2   : CRC32=0x%08x MAC=%pM%s\n",
++			       c2, f2 + 4, mtd_is_bitflip(r2) ? " [BITFLIP]" : "");
++			printf("mirror     : %s\n", eq ? "OK (byte-for-byte identical)" : "MISMATCH!");
++		}
++	}
++	free(f1);
++	free(f2);
++
++	/* 5. Kernel uImage header check */
++	retlen = 0;
++	r1 = mtd_read(upper, AX53U_FW1_OFFSET, sizeof(hdr_buf), &retlen, hdr_buf);
++	if ((!r1 || mtd_is_bitflip(r1)) && retlen == sizeof(hdr_buf)) {
++		const struct legacy_img_hdr *h = (const struct legacy_img_hdr *)hdr_buf;
++
++		if (be32_to_cpu(h->ih_magic) == AX53U_UIMAGE_MAGIC)
++			printf("kernel     : uImage '%.32s' size=%u B%s\n",
++			       h->ih_name, be32_to_cpu(h->ih_size),
++			       mtd_is_bitflip(r1) ? " [BITFLIP]" : "");
++		else
++			printf("kernel     : magic=0x%08x (not legacy uImage)\n",
++			       be32_to_cpu(h->ih_magic));
++	}
++
++	/* 6. Env region header check */
++	retlen = 0;
++	r1 = mtd_read(upper, AX53U_ENV_OFFSET, 16, &retlen, hdr_buf);
++	if ((!r1 || mtd_is_bitflip(r1)) && retlen == 16) {
++		u32 ecrc = le32_to_cpu(*(const u32 *)hdr_buf);
++
++		if (ecrc == 0xffffffffU)
++			printf("u-boot-env : erased (using default env)\n");
++		else
++			printf("u-boot-env : LE CRC32=0x%08x%s\n", ecrc,
++			       mtd_is_bitflip(r1) ? " [BITFLIP]" : "");
++	}
++
++	return CMD_RET_SUCCESS;
+ }
+ 
+ static int do_ax53uled(struct cmd_tbl *cmdtp, int flag, int argc,
+@@ -438,13 +623,17 @@ U_BOOT_CMD(ax53ubootm, 2, 0, do_ax53ubootm,
+ 	   "[addr]");
+ 
+ U_BOOT_CMD(ax53urestore, 3, 0, do_ax53urestore,
+-	   "validate and flash OpenWrt factory.bin to nmbm0 firmware (0x3e0000)",
++	   "validate OpenWrt factory.bin, erase full 50 MiB firmware, flash & verify",
+ 	   "<addr> <len>");
+ 
+ U_BOOT_CMD(ax53uuboot, 3, 0, do_ax53uuboot,
+-	   "validate and flash MT7621 NAND U-Boot to mtd0 (0x0)",
++	   "dual-stage validate and flash MT7621 NAND U-Boot to mtd0 (0x0)",
+ 	   "<addr> <len>");
+ 
++U_BOOT_CMD(ax53uhealth, 1, 0, do_ax53uhealth,
++	   "read-only audit of NFI timing, NAND ECC, NMBM, factory mirror & headers",
++	   "");
++
+ U_BOOT_CMD(ax53uled, 3, 0, do_ax53uled,
+ 	   "control ASUS RT-AX53U front LEDs",
+ 	   "<power|usb> <on|off>");
+diff --git a/board/asus/rt-ax53u/board.c b/board/asus/rt-ax53u/board.c
+index 917637e9..4f14c839 100644
+--- a/board/asus/rt-ax53u/board.c
++++ b/board/asus/rt-ax53u/board.c
+@@ -4,7 +4,8 @@
+  *   - MediaTek MT7621A @ 880 MHz, 256 MiB DDR3 @ 1200 MT/s
+  *   - Spansion S34ML01G2 128 MiB parallel SLC NAND (2048+64, 128 KiB PEB)
+  *   - MediaTek NMBM management region at blocks 960..1023 (0x07800000..0x08000000)
+- *   - Factory MAC stored in nmbm0 offset 0x1e0004 (factory+0x4)
++ *   - Factory MAC stored in nmbm0 offset 0x1e0004 (factory+0x4), mirrored at
++ *     0x2e0004 (factory2+0x4)
+  *   - GPIOs (active-low): 13=blue:power, 14=blue:usb, 15=WPS, 16=Reset
+  */
+ 
+@@ -22,7 +23,8 @@
+ 
+ #define AX53U_NMBM_MAX_RATIO		1
+ #define AX53U_NMBM_MAX_BLOCKS		256
+-#define AX53U_FACTORY_MAC_OFFSET	0x001e0004U
++#define AX53U_FACTORY1_MAC_OFFSET	0x001e0004U
++#define AX53U_FACTORY2_MAC_OFFSET	0x002e0004U
+ 
+ #define MT7621_GPIO_BASE		0xbe000600UL
+ #define MT7621_GPIO_CTRL0		(MT7621_GPIO_BASE + 0x00)
+@@ -74,21 +76,53 @@ static bool ax53u_reset_button_pressed(void)
+ 	return pressed >= 4;
+ }
+ 
+-static bool read_factory_mac_from_nmbm(u8 mac[6])
++static int read_mac_at(struct mtd_info *mtd, u32 offset, u8 mac[6],
++		       const char *name)
+ {
+-	struct mtd_info *mtd;
+ 	size_t retlen = 0;
+ 	int ret;
+ 
++	ret = mtd_read(mtd, offset, 6, &retlen, mac);
++	if (mtd_is_bitflip(ret)) {
++		printf("ASUS RT-AX53U: WARNING: corrected bitflips reading %s MAC (0x%x)\n",
++		       name, offset);
++	} else if (ret) {
++		printf("ASUS RT-AX53U: WARNING: %s MAC read error (%d) at 0x%x\n",
++		       name, ret, offset);
++		return ret;
++	}
++	if (retlen != 6 || !is_valid_ethaddr(mac))
++		return -EINVAL;
++	return 0;
++}
++
++static bool read_factory_mac_from_nmbm(u8 mac[6], const char **src_out)
++{
++	struct mtd_info *mtd;
++	u8 mac2[6];
++	int r1, r2;
++
+ 	mtd = nmbm_mtd_get_upper_by_index(0);
+ 	if (!mtd)
+ 		return false;
+ 
+-	ret = mtd_read(mtd, AX53U_FACTORY_MAC_OFFSET, 6, &retlen, mac);
+-	if (ret || retlen != 6)
+-		return false;
++	r1 = read_mac_at(mtd, AX53U_FACTORY1_MAC_OFFSET, mac, "factory");
++	r2 = read_mac_at(mtd, AX53U_FACTORY2_MAC_OFFSET, mac2, "factory2");
+ 
+-	return is_valid_ethaddr(mac);
++	if (!r1 && !r2 && memcmp(mac, mac2, 6) != 0)
++		printf("ASUS RT-AX53U: WARNING: factory MAC (%pM) != factory2 MAC (%pM)\n",
++		       mac, mac2);
++
++	if (!r1) {
++		*src_out = "factory (0x1e0004)";
++		return true;
++	}
++	if (!r2) {
++		memcpy(mac, mac2, 6);
++		*src_out = "factory2 (0x2e0004)";
++		return true;
++	}
++	return false;
+ }
+ 
+ int board_nmbm_init(void)
+@@ -125,21 +159,34 @@ int board_nmbm_init(void)
+ int board_late_init(void)
+ {
+ 	u8 mac[6];
++	const char *mac_src = NULL;
+ 
+ 	/* Power LED ON, USB LED OFF */
+ 	ax53u_led_set(AX53U_GPIO_LED_POWER, true);
+ 	ax53u_led_set(AX53U_GPIO_LED_USB, false);
+ 
+ 	if (!eth_env_get_enetaddr("ethaddr", mac)) {
+-		if (read_factory_mac_from_nmbm(mac)) {
++		if (read_factory_mac_from_nmbm(mac, &mac_src)) {
+ 			eth_env_set_enetaddr("ethaddr", mac);
+-			printf("ASUS RT-AX53U: loaded factory MAC %pM from nmbm0 (0x%x)\n",
+-			       mac, AX53U_FACTORY_MAC_OFFSET);
++			printf("ASUS RT-AX53U: loaded MAC %pM from nmbm0 %s\n",
++			       mac, mac_src);
+ 		} else {
+ 			memcpy(mac, ax53u_fallback_mac, 6);
+ 			eth_env_set_enetaddr("ethaddr", mac);
+ 			printf("ASUS RT-AX53U: using fallback MAC %pM\n", mac);
+ 		}
++	} else {
++		/* Still audit factory/factory2 MAC parity on boot */
++		u8 m1[6], m2[6];
++		struct mtd_info *mtd = nmbm_mtd_get_upper_by_index(0);
++
++		if (mtd) {
++			int r1 = read_mac_at(mtd, AX53U_FACTORY1_MAC_OFFSET, m1, "factory");
++			int r2 = read_mac_at(mtd, AX53U_FACTORY2_MAC_OFFSET, m2, "factory2");
++			if (!r1 && !r2 && memcmp(m1, m2, 6) != 0)
++				printf("ASUS RT-AX53U: WARNING: factory MAC (%pM) != factory2 MAC (%pM)\n",
++				       m1, m2);
++		}
+ 	}
+ 
+ 	if (ax53u_reset_button_pressed()) {
+diff --git a/configs/asus_rt_ax53u_defconfig b/configs/asus_rt_ax53u_defconfig
+index d6624f19..e6bd4dfe 100644
+--- a/configs/asus_rt_ax53u_defconfig
++++ b/configs/asus_rt_ax53u_defconfig
+@@ -32,6 +32,7 @@ CONFIG_DEBUG_UART=y
+ CONFIG_LEGACY_IMAGE_FORMAT=y
+ CONFIG_FIT=y
+ # CONFIG_ARCH_FIXUP_FDT_MEMORY is not set
++# CONFIG_BOOTSTD is not set
+ CONFIG_SYS_CONSOLE_INFO_QUIET=y
+ CONFIG_SYS_PROMPT="RT-AX53U# "
+ CONFIG_BOOTDELAY=2
+@@ -45,6 +46,10 @@ CONFIG_NET_RETRY_COUNT=3
+ CONFIG_HUSH_PARSER=y
+ CONFIG_SYS_CBSIZE=512
+ CONFIG_SYS_PBSIZE=532
++CONFIG_CC_OPTIMIZE_FOR_SPEED=y
++CONFIG_CC_OPTIMIZE_LIBS_FOR_SPEED=y
++CONFIG_OPTIMIZE_INLINING=y
++CONFIG_SPL_OPTIMIZE_INLINING=y
+ CONFIG_SPL_MAX_SIZE=0x30000
+ CONFIG_SPL_SYS_MALLOC_SIMPLE=y
+ CONFIG_SPL_NAND_SUPPORT=y
+@@ -64,17 +69,22 @@ CONFIG_CMD_MEMINFO=y
+ CONFIG_CMD_MEMTEST=y
+ CONFIG_CMD_TIME=y
+ CONFIG_CMD_CRC32=y
++CONFIG_CMD_HASH=y
++CONFIG_HASH_VERIFY=y
++CONFIG_CMD_ERASEENV=y
+ CONFIG_CMD_GO=y
+ CONFIG_CMD_BOOTM=y
+ CONFIG_CMD_GPIO=y
+ CONFIG_CMD_MTD=y
++CONFIG_CMD_MTDPARTS=y
+ CONFIG_CMD_NAND=y
+ CONFIG_CMD_NMBM=y
+ CONFIG_CMD_WDT=y
+ CONFIG_CMD_PING=y
+ CONFIG_CMD_DHCP=y
+ CONFIG_CMD_TFTPBOOT=y
+-CONFIG_TFTP_WINDOWSIZE=1
++CONFIG_TFTP_WINDOWSIZE=16
++CONFIG_TFTP_BLOCKSIZE=1468
+ CONFIG_TFTP_TSIZE=y
+ CONFIG_CMD_USB=y
+ CONFIG_CMD_FAT=y
+@@ -111,10 +121,10 @@ CONFIG_USB_XHCI_MTK=y
+ CONFIG_USB_STORAGE=y
+ CONFIG_WDT=y
+ CONFIG_WDT_MT7621=y
++# CONFIG_WATCHDOG_AUTOSTART is not set
+ CONFIG_FAT_WRITE=y
+ # CONFIG_BINMAN_FDT is not set
+ CONFIG_GZIP=y
+ CONFIG_LZMA=y
+ CONFIG_SPL_LZMA=y
+-CONFIG_CC_OPTIMIZE_LIBS_FOR_SPEED=y
+ CONFIG_BAUDRATE=115200
+diff --git a/drivers/mtd/nand/raw/mt7621_nand.c b/drivers/mtd/nand/raw/mt7621_nand.c
+index f6eddb84..63b5d105 100644
+--- a/drivers/mtd/nand/raw/mt7621_nand.c
++++ b/drivers/mtd/nand/raw/mt7621_nand.c
+@@ -40,22 +40,33 @@
+ 
+ #define NFI_ACCCON			0x00c
+ #define   ACCCON_POECS			GENMASK(31, 28)
++#define   ACCCON_POECS_MAX		0x0f
+ #define   ACCCON_POECS_DEF		3
+ #define   ACCCON_PRECS			GENMASK(27, 22)
++#define   ACCCON_PRECS_MAX		0x3f
+ #define   ACCCON_PRECS_DEF		3
+ #define   ACCCON_C2R			GENMASK(21, 16)
++#define   ACCCON_C2R_MAX		0x3f
+ #define   ACCCON_C2R_DEF		7
+ #define   ACCCON_W2R			GENMASK(15, 12)
++#define   ACCCON_W2R_MAX		0x0f
+ #define   ACCCON_W2R_DEF		7
+ #define   ACCCON_WH			GENMASK(11, 8)
++#define   ACCCON_WH_MAX			0x0f
+ #define   ACCCON_WH_DEF			15
+ #define   ACCCON_WST			GENMASK(7, 4)
++#define   ACCCON_WST_MAX		0x0f
+ #define   ACCCON_WST_DEF		15
+ #define   ACCCON_WST_MIN		3
+ #define   ACCCON_RLT			GENMASK(3, 0)
++#define   ACCCON_RLT_MAX		0x0f
+ #define   ACCCON_RLT_DEF		15
+ #define   ACCCON_RLT_MIN		3
+ 
++#define MT7621_NFI_CLK_KHZ		125000
++/* ONFI SDR Mode 1 at 125 MHz NFI clk: ACCTIMING(2, 4, 0, 5, 1, 3, 4) = 0x21005134 */
++#define MT7621_NFI_ACCCON_MODE1		ACCTIMING(2, 4, 0, 5, 1, 3, 4)
++
+ #define NFI_CMD				0x020
+ 
+ #define NFI_ADDRNOB			0x030
+@@ -1103,6 +1114,70 @@ static int mt7621_nfc_block_bad(struct mtd_info *mtd, loff_t ofs)
+ 	return ret;
+ }
+ 
++static int mt7621_nfc_setup_data_interface(struct mtd_info *mtd, int chipnr,
++					   const struct nand_data_interface *conf)
++{
++	struct nand_chip *nand = mtd_to_nand(mtd);
++	struct mt7621_nfc *nfc = nand_get_controller_data(nand);
++	const struct nand_sdr_timings *timings;
++	u32 acccon, temp, rate = MT7621_NFI_CLK_KHZ;
++	u32 tpoecs, tprecs, tc2r, tw2r, twh, twst, trlt;
++
++	timings = nand_get_sdr_timings(conf);
++	if (IS_ERR(timings))
++		return -ENOTSUPP;
++
++	tpoecs = max(timings->tALH_min, timings->tCLH_min) / 1000;
++	tpoecs = DIV_ROUND_UP(tpoecs * rate, 1000000);
++	tpoecs = min_t(u32, tpoecs, ACCCON_POECS_MAX);
++
++	tprecs = max(timings->tCLS_min, timings->tALS_min) / 1000;
++	tprecs = DIV_ROUND_UP(tprecs * rate, 1000000);
++	tprecs = min_t(u32, tprecs, ACCCON_PRECS_MAX);
++
++	/* SDR interface has no tCR (CE# low to RE# low) */
++	tc2r = 0;
++
++	tw2r = timings->tWHR_min / 1000;
++	tw2r = DIV_ROUND_UP(tw2r * rate, 1000000);
++	tw2r = (tw2r > 1) ? DIV_ROUND_UP(tw2r - 1, 2) : 0;
++	tw2r = min_t(u32, tw2r, ACCCON_W2R_MAX);
++
++	twh = max(timings->tREH_min, timings->tWH_min) / 1000;
++	twh = DIV_ROUND_UP(twh * rate, 1000000);
++	twh = twh ? (twh - 1) : 0;
++	twh = min_t(u32, twh, ACCCON_WH_MAX);
++
++	/* Real WE#/RE# hold time in picoseconds */
++	temp = (twh + 1) * 1000000 / rate * 1000;
++
++	/* WE# low time satisfies both tWP and tWC */
++	twst = (temp < timings->tWC_min) ? (timings->tWC_min - temp) : 0;
++	twst = max(timings->tWP_min, twst) / 1000;
++	twst = DIV_ROUND_UP(twst * rate, 1000000);
++	twst = twst ? (twst - 1) : 0;
++	twst = min_t(u32, twst, ACCCON_WST_MAX);
++
++	/* RE# low time satisfies both tRP and tRC */
++	trlt = (temp < timings->tRC_min) ? (timings->tRC_min - temp) : 0;
++	trlt = max(trlt, timings->tRP_min) / 1000;
++	trlt = DIV_ROUND_UP(trlt * rate, 1000000);
++	trlt = trlt ? (trlt - 1) : 0;
++	trlt = min_t(u32, trlt, ACCCON_RLT_MAX);
++
++	if (chipnr == NAND_DATA_IFACE_CHECK_ONLY) {
++		if (twst < ACCCON_WST_MIN || trlt < ACCCON_RLT_MIN)
++			return -ENOTSUPP;
++		return 0;
++	}
++
++	acccon = ACCTIMING(tpoecs, tprecs, tc2r, tw2r, twh, twst, trlt);
++	nfi_write32(nfc, NFI_ACCCON, acccon);
++	debug("mt7621-nand: NFI_ACCCON=0x%08x\n", acccon);
++
++	return 0;
++}
++
+ static void mt7621_nfc_init_chip(struct mt7621_nfc *nfc)
+ {
+ 	struct nand_chip *nand = &nfc->nand;
+@@ -1131,6 +1206,7 @@ static void mt7621_nfc_init_chip(struct mt7621_nfc *nfc)
+ 	nand->read_buf = mt7621_nfc_read_buf;
+ 	nand->cmd_ctrl = mt7621_nfc_cmd_ctrl;
+ 	nand->block_bad = mt7621_nfc_block_bad;
++	nand->setup_data_interface = mt7621_nfc_setup_data_interface;
+ 
+ 	mtd = nand_to_mtd(nand);
+ 	mtd_set_ooblayout(mtd, &mt7621_nfc_ooblayout_ops);
+@@ -1191,6 +1267,11 @@ int mt7621_nfc_spl_post_init(struct mt7621_nfc *nfc)
+ 	if (ret)
+ 		return ret;
+ 
++	if ((nand->onfi_version &&
++	     (le16_to_cpu(nand->onfi_params.async_timing_mode) & BIT(1))) ||
++	    (nand_maf_id == 0x01 && nand_dev_id == 0xf1))
++		nfi_write32(nfc, NFI_ACCCON, MT7621_NFI_ACCCON_MODE1);
++
+ 	nand->numchips = 1;
+ 	nand->mtd.size = nand->chipsize;
+ 
+diff --git a/env/nmbm.c b/env/nmbm.c
+index dca33a05..6dda0ecb 100644
+--- a/env/nmbm.c
++++ b/env/nmbm.c
+@@ -114,7 +114,7 @@ static int readenv(size_t offset, u_char *buf)
+ {
+ 	struct mtd_info *mtd;
+ 	struct mtd_oob_ops ops;
+-	int ret;
++	int ret, had_bitflip = 0;
+ 	size_t len = CONFIG_ENV_SIZE;
+ 
+ 	mtd = nmbm_mtd_get_upper_by_index(0);
+@@ -129,7 +129,9 @@ static int readenv(size_t offset, u_char *buf)
+ 		ops.oobbuf = NULL;
+ 
+ 		ret = mtd_read_oob(mtd, offset, &ops);
+-		if (ret)
++		if (mtd_is_bitflip(ret))
++			had_bitflip = 1;
++		else if (ret)
+ 			return 1;
+ 
+ 		buf += mtd->writesize;
+@@ -137,6 +139,9 @@ static int readenv(size_t offset, u_char *buf)
+ 		offset += mtd->writesize;
+ 	}
+ 
++	if (had_bitflip)
++		printf("WARNING: NMBM env read had corrected bitflips (>= threshold); consider running saveenv\n");
++
+ 	return 0;
+ }
+ 
+diff --git a/include/configs/asus-rt-ax53u.h b/include/configs/asus-rt-ax53u.h
+index ec4a9c91..cb0ecac2 100644
+--- a/include/configs/asus-rt-ax53u.h
++++ b/include/configs/asus-rt-ax53u.h
+@@ -29,13 +29,15 @@
+ 	"serverip=192.168.1.15\0" \
+ 	"netmask=255.255.255.0\0" \
+ 	"netretry=no\0" \
+-	"tftpwindowsize=1\0" \
++	"tftpwindowsize=16\0" \
+ 	"upgrade_available=0\0" \
+ 	"bootcount=0\0" \
++	"mtdids=nmbm0=nmbm0\0" \
++	"mtdparts=nmbm0:512k(u-boot),384k(u-boot-env),1024k(nvram),1024k(factory),1024k(factory2),51200k(firmware),51200k(firmware2),16512k(jffs2)\0" \
+ 	"recovery_file=ax53u-recovery.bin\0" \
+ 	"factory_file=ax53u-factory.bin\0" \
+ 	"tftp_boot=tftpboot 0x83000000 ${recovery_file} && ax53ubootm 0x83000000\0" \
+ 	"tftp_restore=tftpboot 0x83000000 ${factory_file} && ax53urestore 0x83000000 ${filesize} && ax53uboot\0" \
+-	"recovery=echo '*** ASUS RT-AX53U RECOVERY MODE ***'; ax53uled power off; if run tftp_boot; then true; else echo 'TFTP recovery image not found. Shell ready.'; echo 'Use: run tftp_boot | run tftp_restore | ax53uboot | reset'; fi\0"
++	"recovery=echo '*** ASUS RT-AX53U RECOVERY MODE ***'; ax53uled power off; if run tftp_boot; then true; else echo 'TFTP recovery image not found. Shell ready.'; echo 'Use: run tftp_boot | run tftp_restore | ax53uboot | ax53uhealth | reset'; fi\0"
+ 
+ #endif /* __CONFIG_ASUS_RT_AX53U_H */
+-- 
+2.53.0
+

@@ -1,0 +1,25 @@
+
+config global 'main'
+	option enabled '1'
+	option mode 'hw'
+	option power_led 'default'
+
+config port 'wan'
+	option phy '0'
+	option label 'WAN'
+	option mode 'hw'
+
+config port 'lan1'
+	option phy '1'
+	option label 'LAN 1'
+	option mode 'hw'
+
+config port 'lan2'
+	option phy '2'
+	option label 'LAN 2'
+	option mode 'hw'
+
+config port 'lan3'
+	option phy '3'
+	option label 'LAN 3'
+	option mode 'hw'

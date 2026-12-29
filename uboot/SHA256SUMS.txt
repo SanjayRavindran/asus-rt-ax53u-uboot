@@ -1,0 +1,9 @@
+5e1219da24f1314deceed3f2daff2750f699b06ba0be80b15388b3a392e82fa5  u-boot-mt7621.bin
+241bb4ac2b93975f08b25c4d48ae50595ec71d826ee8bdfb6e8c23f94ecfc011  u-boot-spl-ddr.img
+8c1a58724c0b79eb66202518e3aac671cc5fe640675358dc385ada63cc87cad0  u-boot-lzma.img
+13cba32f94998f71807bd7e96ecf51d6e8c46965ece1ad3b5498b87cfb29c1dc  u-boot-env-rt-ax53u-128k.bin
+3ad72c0f66b036f19080a05f745cb038a20a8df23fdb1dd86df0e1ce123fc344  0001-mtd-port-MediaTek-NMBM-support-and-env-nmbm-retlen-f.patch
+83025da31a2cc4ce20157a1ea23fb9509f14150a737b3072e55f1b4be22201a5  0002-board-asus-add-RT-AX53U-MT7621A-NAND-NMBM-U-Boot-v20.patch
+a050f8abe595f2fec2f3300c0fb611f7c3edd2bea7895a95d5506e9155f31a0f  0003-ax53u-harden-NAND-safety-add-ONFI-Mode-1-timing-1004.patch
+0c37ad6ab20d737b2bd9a6cd1b2950da4fc6d3da1e328f07460f5224a9ace85e  0004-ax53u-enable-S-Record-loads-and-add-interactive-ax53.patch
+2b3bbbd678a1f0769f699b63eb84f2df015d95295b04a20e478432851f199bb9  0005-ax53u-achieve-full-factory-parity-bootmenu-tftpsrv-u.patch

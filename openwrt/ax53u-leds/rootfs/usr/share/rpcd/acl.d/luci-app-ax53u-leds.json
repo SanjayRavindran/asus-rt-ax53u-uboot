@@ -1,0 +1,18 @@
+{
+	"luci-app-ax53u-leds": {
+		"description": "Configure ASUS RT-AX53U MT7530 Ethernet port and system LEDs",
+		"read": {
+			"file": {
+				"/usr/sbin/ax53u-led": [ "exec" ],
+				"/usr/sbin/ax53u-led status --json": [ "exec" ]
+			},
+			"ubus": {
+				"file": [ "exec" ]
+			},
+			"uci": [ "ax53u_leds" ]
+		},
+		"write": {
+			"uci": [ "ax53u_leds" ]
+		}
+	}
+}

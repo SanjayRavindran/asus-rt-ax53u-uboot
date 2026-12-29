@@ -1,0 +1,123 @@
+From 814b613638eeee17a971790e433bcf99ecc1fffb Mon Sep 17 00:00:00 2001
+From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
+Date: Tue, 29 Dec 2026 06:25:20 +0000
+Subject: [PATCH] ax53u: enable S-Record (loads) and add interactive ax53uload
+ transfer menu
+
+---
+ board/asus/rt-ax53u/ax53u_boot.c | 64 ++++++++++++++++++++++++++++++++
+ configs/asus_rt_ax53u_defconfig  |  5 ++-
+ 2 files changed, 67 insertions(+), 2 deletions(-)
+
+diff --git a/board/asus/rt-ax53u/ax53u_boot.c b/board/asus/rt-ax53u/ax53u_boot.c
+index b174c813..3f5394b3 100644
+--- a/board/asus/rt-ax53u/ax53u_boot.c
++++ b/board/asus/rt-ax53u/ax53u_boot.c
+@@ -15,6 +15,7 @@
+  *                                NMBM state, factory vs factory2 calibration
+  *                                mirror (128 KiB CRC32), kernel & env headers
+  *   - ax53uled <power|usb> <on|off>
++ *   - ax53uload [addr] [file]  : interactive load menu (TFTP/X/Ymodem/Kermit/S-Rec)
+  *
+  * Protected regions never touched by ax53urestore:
+  *   u-boot (0x0), u-boot-env (0x80000), nvram (0xe0000), factory (0x1e0000),
+@@ -22,6 +23,7 @@
+  */
+ 
+ #include <command.h>
++#include <console.h>
+ #include <env.h>
+ #include <image.h>
+ #include <malloc.h>
+@@ -614,6 +616,64 @@ static int do_ax53uled(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	return CMD_RET_SUCCESS;
+ }
+ 
++
++static int do_ax53uload(struct cmd_tbl *cmdtp, int flag, int argc,
++			char *const argv[])
++{
++	ulong addr = CONFIG_SYS_LOAD_ADDR;
++	const char *fname = env_get("recovery_file");
++	char cmd[192];
++	int ch;
++
++	if (!fname || !fname[0])
++		fname = "ax53u-recovery.bin";
++
++	if (argc >= 2)
++		addr = hextoul(argv[1], NULL);
++	if (argc >= 3)
++		fname = argv[2];
++
++	printf("Select load method (target 0x%08lx):\n"
++	       "    0 - TFTP client (Default)\n"
++	       "    1 - Xmodem\n"
++	       "    2 - Ymodem\n"
++	       "    3 - Kermit\n"
++	       "    4 - S-Record\n"
++	       "Choice [0]: ", addr);
++
++	ch = getchar();
++	if (ch == 3 || ch == 'q' || ch == 'Q') {
++		printf("^C\nCancelled.\n");
++		return CMD_RET_FAILURE;
++	}
++	if (ch == '\r' || ch == '\n')
++		ch = '0';
++	printf("%c\n", ch);
++
++	switch (ch) {
++	case '0':
++		snprintf(cmd, sizeof(cmd), "tftpboot 0x%08lx %s", addr, fname);
++		break;
++	case '1':
++		snprintf(cmd, sizeof(cmd), "loadx 0x%08lx", addr);
++		break;
++	case '2':
++		snprintf(cmd, sizeof(cmd), "loady 0x%08lx", addr);
++		break;
++	case '3':
++		snprintf(cmd, sizeof(cmd), "loadb 0x%08lx", addr);
++		break;
++	case '4':
++		snprintf(cmd, sizeof(cmd), "loads 0x%08lx", addr);
++		break;
++	default:
++		printf("ax53uload: invalid choice '%c' (expected 0-4)\n", ch);
++		return CMD_RET_FAILURE;
++	}
++
++	return run_command(cmd, 0);
++}
++
+ U_BOOT_CMD(ax53uboot, 2, 0, do_ax53uboot,
+ 	   "CRC32-verify and boot OpenWrt kernel from nmbm0",
+ 	   "[1|firmware|2|firmware2|hex_offset]");
+@@ -637,3 +697,7 @@ U_BOOT_CMD(ax53uhealth, 1, 0, do_ax53uhealth,
+ U_BOOT_CMD(ax53uled, 3, 0, do_ax53uled,
+ 	   "control ASUS RT-AX53U front LEDs",
+ 	   "<power|usb> <on|off>");
++
++U_BOOT_CMD(ax53uload, 3, 0, do_ax53uload,
++	   "interactive image load menu (TFTP, Xmodem, Ymodem, Kermit, S-Record)",
++	   "[addr] [filename]");
+diff --git a/configs/asus_rt_ax53u_defconfig b/configs/asus_rt_ax53u_defconfig
+index e6bd4dfe..edfb087e 100644
+--- a/configs/asus_rt_ax53u_defconfig
++++ b/configs/asus_rt_ax53u_defconfig
+@@ -62,8 +62,9 @@ CONFIG_SPL_NAND_IDENT=y
+ # CONFIG_CMD_XIMG is not set
+ CONFIG_CMD_BDI=y
+ CONFIG_CMD_DM=y
+-CONFIG_CMD_LOADY=y
+-# CONFIG_CMD_LOADS is not set
++CONFIG_CMD_LOADB=y
++CONFIG_CMD_LOADS=y
++CONFIG_SYS_LOADS_BAUD_CHANGE=y
+ CONFIG_CMD_MEMORY=y
+ CONFIG_CMD_MEMINFO=y
+ CONFIG_CMD_MEMTEST=y
+-- 
+2.53.0
+

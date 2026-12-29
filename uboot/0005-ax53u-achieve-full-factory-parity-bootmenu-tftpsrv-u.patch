@@ -1,0 +1,383 @@
+From 9444c2c129cef4139bf938fa2ef06fb2c101140a Mon Sep 17 00:00:00 2001
+From: Sanjay Ravindran <mail2snjyrvndrn@gmail.com>
+Date: Tue, 29 Dec 2026 06:30:53 +0000
+Subject: [PATCH] ax53u: achieve full factory parity (bootmenu, tftpsrv,
+ upgrade/eeprom, WPS, skip BBT scan)
+
+---
+ board/asus/rt-ax53u/ax53u_boot.c   | 209 +++++++++++++++++++++++++++++
+ board/asus/rt-ax53u/board.c        |  15 ++-
+ configs/asus_rt_ax53u_defconfig    |  10 +-
+ drivers/mtd/nand/raw/mt7621_nand.c |   6 +-
+ include/configs/asus-rt-ax53u.h    |  13 +-
+ 5 files changed, 244 insertions(+), 9 deletions(-)
+
+diff --git a/board/asus/rt-ax53u/ax53u_boot.c b/board/asus/rt-ax53u/ax53u_boot.c
+index 3f5394b3..b38bdf1c 100644
+--- a/board/asus/rt-ax53u/ax53u_boot.c
++++ b/board/asus/rt-ax53u/ax53u_boot.c
+@@ -16,6 +16,8 @@
+  *                                mirror (128 KiB CRC32), kernel & env headers
+  *   - ax53uled <power|usb> <on|off>
+  *   - ax53uload [addr] [file]  : interactive load menu (TFTP/X/Ymodem/Kermit/S-Rec)
++ *   - ax53uupgrade <fw|uboot>  : load via 5-protocol menu + safe flash & verify
++ *   - ax53ueeprom [check|sync1to2|sync2to1] : audit or repair factory mirror
+  *
+  * Protected regions never touched by ax53urestore:
+  *   u-boot (0x0), u-boot-env (0x80000), nvram (0xe0000), factory (0x1e0000),
+@@ -674,6 +676,205 @@ static int do_ax53uload(struct cmd_tbl *cmdtp, int flag, int argc,
+ 	return run_command(cmd, 0);
+ }
+ 
++
++static int do_ax53uupgrade(struct cmd_tbl *cmdtp, int flag, int argc,
++			   char *const argv[])
++{
++	const char *target, *fname;
++	ulong addr = AX53U_LOAD_ADDR;
++	ulong fsize;
++	char *load_argv[3];
++	char addr_str[20];
++	char cmd[96];
++	int ret;
++
++	if (argc < 2)
++		return CMD_RET_USAGE;
++
++	target = argv[1];
++	if (!strcmp(target, "firmware") || !strcmp(target, "fw")) {
++		target = "firmware";
++		fname = env_get("factory_file");
++		if (!fname || !fname[0])
++			fname = "ax53u-factory.bin";
++	} else if (!strcmp(target, "uboot") || !strcmp(target, "bootloader")) {
++		target = "uboot";
++		fname = env_get("uboot_file");
++		if (!fname || !fname[0])
++			fname = "u-boot-mt7621.bin";
++	} else {
++		printf("ax53uupgrade: invalid target '%s' (expected firmware|uboot)\n",
++		       target);
++		return CMD_RET_USAGE;
++	}
++
++	if (argc >= 3)
++		addr = hextoul(argv[2], NULL);
++	if (argc >= 4)
++		fname = argv[3];
++
++	snprintf(addr_str, sizeof(addr_str), "0x%08lx", addr);
++	load_argv[0] = "ax53uload";
++	load_argv[1] = addr_str;
++	load_argv[2] = (char *)fname;
++
++	env_set("filesize", NULL);
++	ret = do_ax53uload(cmdtp, flag, 3, load_argv);
++	if (ret != CMD_RET_SUCCESS)
++		return ret;
++
++	fsize = env_get_hex("filesize", 0);
++	if (!fsize) {
++		printf("ax53uupgrade: transfer reported filesize=0, aborting flash\n");
++		return CMD_RET_FAILURE;
++	}
++
++	printf("ax53uupgrade: loaded %lu (0x%lx) B at %s -> %s\n",
++	       fsize, fsize, addr_str, target);
++	if (!strcmp(target, "firmware"))
++		snprintf(cmd, sizeof(cmd), "ax53urestore %s 0x%lx", addr_str, fsize);
++	else
++		snprintf(cmd, sizeof(cmd), "ax53uuboot %s 0x%lx", addr_str, fsize);
++
++	return run_command(cmd, 0);
++}
++
++static int do_ax53ueeprom(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	const char *sub = (argc >= 2) ? argv[1] : "check";
++	struct mtd_info *upper = ax53u_get_nmbm();
++	u8 *f1 = NULL, *f2 = NULL, *vb = NULL;
++	const u8 *src;
++	size_t retlen = 0;
++	u32 src_off, dst_off;
++	const char *src_name, *dst_name;
++	struct erase_info ei;
++	int r1, r2, src_r, rc = CMD_RET_FAILURE;
++
++	if (!upper)
++		return CMD_RET_FAILURE;
++
++	f1 = memalign(ARCH_DMA_MINALIGN, AX53U_FACTORY_AUDIT_LEN);
++	f2 = memalign(ARCH_DMA_MINALIGN, AX53U_FACTORY_AUDIT_LEN);
++	if (!f1 || !f2) {
++		printf("ax53ueeprom: out of memory\n");
++		goto out;
++	}
++
++	retlen = 0;
++	r1 = mtd_read(upper, AX53U_FACTORY1_OFFSET, AX53U_FACTORY_AUDIT_LEN,
++		      &retlen, f1);
++	if ((r1 && !mtd_is_bitflip(r1)) || retlen != AX53U_FACTORY_AUDIT_LEN) {
++		printf("ax53ueeprom: factory read failed (%d, %zu/%u)\n",
++		       r1, retlen, AX53U_FACTORY_AUDIT_LEN);
++		goto out;
++	}
++	retlen = 0;
++	r2 = mtd_read(upper, AX53U_FACTORY2_OFFSET, AX53U_FACTORY_AUDIT_LEN,
++		      &retlen, f2);
++	if ((r2 && !mtd_is_bitflip(r2)) || retlen != AX53U_FACTORY_AUDIT_LEN) {
++		printf("ax53ueeprom: factory2 read failed (%d, %zu/%u)\n",
++		       r2, retlen, AX53U_FACTORY_AUDIT_LEN);
++		goto out;
++	}
++
++	if (!strcmp(sub, "check")) {
++		u32 c1 = crc32(0, f1, AX53U_FACTORY_AUDIT_LEN);
++		u32 c2 = crc32(0, f2, AX53U_FACTORY_AUDIT_LEN);
++		bool eq = (memcmp(f1, f2, AX53U_FACTORY_AUDIT_LEN) == 0);
++
++		printf("factory    : CRC32=0x%08x MAC=%pM (%s)%s\n",
++		       c1, f1 + 4, is_valid_ethaddr(f1 + 4) ? "valid" : "INVALID",
++		       mtd_is_bitflip(r1) ? " [BITFLIP]" : "");
++		printf("factory2   : CRC32=0x%08x MAC=%pM (%s)%s\n",
++		       c2, f2 + 4, is_valid_ethaddr(f2 + 4) ? "valid" : "INVALID",
++		       mtd_is_bitflip(r2) ? " [BITFLIP]" : "");
++		printf("mirror     : %s\n",
++		       eq ? "OK (byte-for-byte identical)" : "MISMATCH!");
++		rc = eq ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++		goto out;
++	}
++
++	if (!strcmp(sub, "sync1to2")) {
++		src_off = AX53U_FACTORY1_OFFSET;
++		dst_off = AX53U_FACTORY2_OFFSET;
++		src_name = "factory";
++		dst_name = "factory2";
++	} else if (!strcmp(sub, "sync2to1")) {
++		src_off = AX53U_FACTORY2_OFFSET;
++		dst_off = AX53U_FACTORY1_OFFSET;
++		src_name = "factory2";
++		dst_name = "factory";
++	} else {
++		rc = CMD_RET_USAGE;
++		goto out;
++	}
++
++	src = (src_off == AX53U_FACTORY1_OFFSET) ? f1 : f2;
++	src_r = (src_off == AX53U_FACTORY1_OFFSET) ? r1 : r2;
++	if (!is_valid_ethaddr(src + 4)) {
++		printf("ax53ueeprom: REFUSING sync -- %s MAC %pM is invalid\n",
++		       src_name, src + 4);
++		goto out;
++	}
++	if (mtd_is_bitflip(src_r))
++		printf("ax53ueeprom: WARNING: corrected bitflips in source %s\n",
++		       src_name);
++
++	if (memcmp(f1, f2, AX53U_FACTORY_AUDIT_LEN) == 0) {
++		printf("ax53ueeprom: %s and %s already byte-for-byte identical; no write needed\n",
++		       src_name, dst_name);
++		rc = CMD_RET_SUCCESS;
++		goto out;
++	}
++
++	vb = memalign(ARCH_DMA_MINALIGN, AX53U_FACTORY_AUDIT_LEN);
++	if (!vb) {
++		printf("ax53ueeprom: out of memory (verify buffer)\n");
++		goto out;
++	}
++
++	printf("ax53ueeprom: erasing %s @0x%08x (%u B)...\n",
++	       dst_name, dst_off, AX53U_FACTORY_AUDIT_LEN);
++	memset(&ei, 0, sizeof(ei));
++	ei.mtd = upper;
++	ei.addr = dst_off;
++	ei.len = AX53U_FACTORY_AUDIT_LEN;
++	if (mtd_erase(upper, &ei)) {
++		printf("ax53ueeprom: erase failed on %s\n", dst_name);
++		goto out;
++	}
++
++	printf("ax53ueeprom: writing %s -> %s...\n", src_name, dst_name);
++	retlen = 0;
++	if (mtd_write(upper, dst_off, AX53U_FACTORY_AUDIT_LEN, &retlen, src) ||
++	    retlen != AX53U_FACTORY_AUDIT_LEN) {
++		printf("ax53ueeprom: write failed on %s (%zu/%u)\n",
++		       dst_name, retlen, AX53U_FACTORY_AUDIT_LEN);
++		goto out;
++	}
++
++	retlen = 0;
++	r2 = mtd_read(upper, dst_off, AX53U_FACTORY_AUDIT_LEN, &retlen, vb);
++	if (r2 || retlen != AX53U_FACTORY_AUDIT_LEN ||
++	    memcmp(src, vb, AX53U_FACTORY_AUDIT_LEN) != 0) {
++		printf("ax53ueeprom: VERIFY FAILED on %s (ret=%d, %zu/%u)\n",
++		       dst_name, r2, retlen, AX53U_FACTORY_AUDIT_LEN);
++		goto out;
++	}
++
++	printf("ax53ueeprom: %s -> %s sync & zero-bitflip verify OK (CRC32=0x%08x)\n",
++	       src_name, dst_name, crc32(0, src, AX53U_FACTORY_AUDIT_LEN));
++	rc = CMD_RET_SUCCESS;
++
++out:
++	free(vb);
++	free(f2);
++	free(f1);
++	return rc;
++}
++
+ U_BOOT_CMD(ax53uboot, 2, 0, do_ax53uboot,
+ 	   "CRC32-verify and boot OpenWrt kernel from nmbm0",
+ 	   "[1|firmware|2|firmware2|hex_offset]");
+@@ -701,3 +902,11 @@ U_BOOT_CMD(ax53uled, 3, 0, do_ax53uled,
+ U_BOOT_CMD(ax53uload, 3, 0, do_ax53uload,
+ 	   "interactive image load menu (TFTP, Xmodem, Ymodem, Kermit, S-Record)",
+ 	   "[addr] [filename]");
++
++U_BOOT_CMD(ax53uupgrade, 4, 0, do_ax53uupgrade,
++	   "load firmware/uboot via 5-protocol menu and safely flash + verify",
++	   "<firmware|uboot> [addr] [filename]");
++
++U_BOOT_CMD(ax53ueeprom, 2, 0, do_ax53ueeprom,
++	   "audit or repair redundant factory/factory2 128 KiB EEPROM mirror",
++	   "[check|sync1to2|sync2to1]");
+diff --git a/board/asus/rt-ax53u/board.c b/board/asus/rt-ax53u/board.c
+index 4f14c839..378b5839 100644
+--- a/board/asus/rt-ax53u/board.c
++++ b/board/asus/rt-ax53u/board.c
+@@ -56,9 +56,9 @@ void ax53u_led_set(int gpio, bool on)
+ 		writel(bit, (void __iomem *)MT7621_GPIO_DSET0);
+ }
+ 
+-static bool ax53u_reset_button_pressed(void)
++static bool ax53u_button_pressed(int gpio)
+ {
+-	u32 bit = BIT(AX53U_GPIO_BTN_RESET);
++	u32 bit = BIT(gpio);
+ 	u32 val;
+ 	int i, pressed = 0;
+ 
+@@ -142,7 +142,7 @@ int board_nmbm_init(void)
+ 	}
+ 
+ 	ret = nmbm_attach_mtd(lower,
+-			      NMBM_F_CREATE | NMBM_F_EMPTY_PAGE_ECC_OK,
++			      NMBM_F_EMPTY_PAGE_ECC_OK,
+ 			      AX53U_NMBM_MAX_RATIO,
+ 			      AX53U_NMBM_MAX_BLOCKS, &upper);
+ 	printf("\n");
+@@ -189,13 +189,20 @@ int board_late_init(void)
+ 		}
+ 	}
+ 
+-	if (ax53u_reset_button_pressed()) {
++	if (ax53u_button_pressed(AX53U_GPIO_BTN_RESET)) {
+ 		env_set("ax53u_reset_btn", "1");
+ 		printf("ASUS RT-AX53U: RESET button held -> entering recovery mode\n");
+ 	} else {
+ 		env_set("ax53u_reset_btn", "0");
+ 	}
+ 
++	if (ax53u_button_pressed(AX53U_GPIO_BTN_WPS)) {
++		env_set("ax53u_wps_btn", "1");
++		printf("ASUS RT-AX53U: WPS button held -> launching bootmenu\n");
++	} else {
++		env_set("ax53u_wps_btn", "0");
++	}
++
+ 	printf("ASUS RT-AX53U: MT7621A + S34ML01G2 NAND (NMBM) + MT7530 ready, MAC %pM\n",
+ 	       mac);
+ 	return 0;
+diff --git a/configs/asus_rt_ax53u_defconfig b/configs/asus_rt_ax53u_defconfig
+index edfb087e..db26c4c4 100644
+--- a/configs/asus_rt_ax53u_defconfig
++++ b/configs/asus_rt_ax53u_defconfig
+@@ -41,7 +41,7 @@ CONFIG_BOOTCOUNT_ENV=y
+ CONFIG_BOOTCOUNT_BOOTLIMIT=3
+ CONFIG_BOOTCOUNT_ALTBOOTCMD="run recovery"
+ CONFIG_USE_BOOTCOMMAND=y
+-CONFIG_BOOTCOMMAND="if test \"${ax53u_reset_btn}\" = 1; then run recovery; elif ax53uboot; then true; else run recovery; fi"
++CONFIG_BOOTCOMMAND="if test \"${ax53u_reset_btn}\" = 1; then run recovery; elif test \"${ax53u_wps_btn}\" = 1; then bootmenu 10; elif ax53uboot; then true; else run recovery; fi"
+ CONFIG_NET_RETRY_COUNT=3
+ CONFIG_HUSH_PARSER=y
+ CONFIG_SYS_CBSIZE=512
+@@ -84,6 +84,13 @@ CONFIG_CMD_WDT=y
+ CONFIG_CMD_PING=y
+ CONFIG_CMD_DHCP=y
+ CONFIG_CMD_TFTPBOOT=y
++CONFIG_CMD_BOOTMENU=y
++CONFIG_CMD_TFTPSRV=y
++CONFIG_CMD_TFTPPUT=y
++CONFIG_CMD_SAVES=y
++CONFIG_CMD_LZMADEC=y
++CONFIG_CMD_MII=y
++CONFIG_CMD_MDIO=y
+ CONFIG_TFTP_WINDOWSIZE=16
+ CONFIG_TFTP_BLOCKSIZE=1468
+ CONFIG_TFTP_TSIZE=y
+@@ -129,3 +136,4 @@ CONFIG_GZIP=y
+ CONFIG_LZMA=y
+ CONFIG_SPL_LZMA=y
+ CONFIG_BAUDRATE=115200
++CONFIG_MIPS_RELOCATION_TABLE_SIZE=0x9000
+diff --git a/drivers/mtd/nand/raw/mt7621_nand.c b/drivers/mtd/nand/raw/mt7621_nand.c
+index 63b5d105..775123eb 100644
+--- a/drivers/mtd/nand/raw/mt7621_nand.c
++++ b/drivers/mtd/nand/raw/mt7621_nand.c
+@@ -1080,7 +1080,7 @@ static int mt7621_nfc_block_bad(struct mtd_info *mtd, loff_t ofs)
+ 	struct nand_chip *nand = mtd_to_nand(mtd);
+ 	struct mtd_oob_ops ops;
+ 	int ret, i = 0;
+-	u16 bad;
++	u16 bad = 0;
+ 
+ 	memset(&ops, 0, sizeof(ops));
+ 	ops.oobbuf = (uint8_t *)&bad;
+@@ -1103,7 +1103,7 @@ static int mt7621_nfc_block_bad(struct mtd_info *mtd, loff_t ofs)
+ 			return ret;
+ 
+ 		if (likely(nand->badblockbits == 8))
+-			ret = bad != 0xFF;
++			ret = (nand->options & NAND_BUSWIDTH_16) ? (bad != 0xFFFF) : ((bad & 0xFF) != 0xFF);
+ 		else
+ 			ret = hweight8(bad) < nand->badblockbits;
+ 
+@@ -1186,7 +1186,7 @@ static void mt7621_nfc_init_chip(struct mt7621_nfc *nfc)
+ 
+ 	nand_set_controller_data(nand, nfc);
+ 
+-	nand->options |= NAND_NO_SUBPAGE_WRITE;
++	nand->options |= NAND_NO_SUBPAGE_WRITE | NAND_SKIP_BBTSCAN;
+ 
+ 	nand->ecc.mode = NAND_ECC_HW_SYNDROME;
+ 	nand->ecc.read_page = mt7621_nfc_read_page_hwecc;
+diff --git a/include/configs/asus-rt-ax53u.h b/include/configs/asus-rt-ax53u.h
+index cb0ecac2..39cc5ef1 100644
+--- a/include/configs/asus-rt-ax53u.h
++++ b/include/configs/asus-rt-ax53u.h
+@@ -36,8 +36,19 @@
+ 	"mtdparts=nmbm0:512k(u-boot),384k(u-boot-env),1024k(nvram),1024k(factory),1024k(factory2),51200k(firmware),51200k(firmware2),16512k(jffs2)\0" \
+ 	"recovery_file=ax53u-recovery.bin\0" \
+ 	"factory_file=ax53u-factory.bin\0" \
++	"uboot_file=u-boot-mt7621.bin\0" \
+ 	"tftp_boot=tftpboot 0x83000000 ${recovery_file} && ax53ubootm 0x83000000\0" \
+ 	"tftp_restore=tftpboot 0x83000000 ${factory_file} && ax53urestore 0x83000000 ${filesize} && ax53uboot\0" \
+-	"recovery=echo '*** ASUS RT-AX53U RECOVERY MODE ***'; ax53uled power off; if run tftp_boot; then true; else echo 'TFTP recovery image not found. Shell ready.'; echo 'Use: run tftp_boot | run tftp_restore | ax53uboot | ax53uhealth | reset'; fi\0"
++	"tftp_rescue=echo 'TFTP server listening on 192.168.1.78 (push image to 0x83000000)...'; tftpsrv 0x83000000\0" \
++	"menu=bootmenu 10\0" \
++	"bootmenu_0=Startup OpenWrt (Default)=ax53uboot\0" \
++	"bootmenu_1=Boot secondary slot (firmware2)=ax53uboot 2\0" \
++	"bootmenu_2=Upgrade firmware (TFTP/X/Ymodem/Kermit/S-Rec)=ax53uupgrade firmware\0" \
++	"bootmenu_3=Upgrade bootloader (TFTP/X/Ymodem/Kermit/S-Rec)=ax53uupgrade uboot\0" \
++	"bootmenu_4=Load & RAM-boot image (TFTP/X/Ymodem/Kermit/S-Rec)=ax53uload && ax53ubootm 0x83000000\0" \
++	"bootmenu_5=TFTP Server Rescue (push to 192.168.1.78)=run tftp_rescue\0" \
++	"bootmenu_6=Hardware & NAND Health Audit=ax53uhealth; ax53ueeprom check\0" \
++	"bootmenu_7=U-Boot Console=echo 'U-Boot console ready'\0" \
++	"recovery=echo '*** ASUS RT-AX53U RECOVERY MODE ***'; ax53uled power off; if run tftp_boot; then true; else echo 'TFTP recovery image not found. Shell ready.'; echo 'Use: run menu | run tftp_boot | run tftp_restore | run tftp_rescue | ax53uupgrade | ax53uhealth | reset'; fi\0"
+ 
+ #endif /* __CONFIG_ASUS_RT_AX53U_H */
+-- 
+2.53.0
+

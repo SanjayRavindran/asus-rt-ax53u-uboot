@@ -1,0 +1,14 @@
+{
+	"admin/system/ax53u-leds": {
+		"title": "Port LEDs",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "system/ax53u_leds"
+		},
+		"depends": {
+			"acl": [ "luci-app-ax53u-leds" ],
+			"uci": { "ax53u_leds": true }
+		}
+	}
+}

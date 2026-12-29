@@ -1,0 +1,28 @@
+# Large firmware/NAND binary blobs & local archives (keep strictly local on .15)
+*.bin
+*.img
+*.tar.gz
+asus_rt_ax53u_nand_backup_*/
+asus_rt_ax53u_uboot_artifacts/
+release/
+
+# Prebuilt / compiled ELF binaries (source + install scripts are tracked)
+openwrt/ax53u-leds/probe_mt7530
+openwrt/ax53u-leds/rootfs/usr/sbin/ax53u-led
+
+# Confidential vendor datasheets (keep strictly local)
+*.pdf
+
+# Local workspace IDE/agent mirrors (canonical skill lives in skills/)
+.agents/
+
+# Logs, caches, and build artifacts
+*.log
+*.o
+*.a
+*.su
+*.cmd
+*.pyc
+__pycache__/
+.DS_Store
+Thumbs.db
