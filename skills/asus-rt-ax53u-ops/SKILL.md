@@ -93,3 +93,12 @@ Zero-kernel-patch userspace MT7530 Port LED controller (`/usr/sbin/ax53u-led`, `
 - `mtd0_u-boot.bin` (stock): `e0c84c42ede5e0701e0d6368e6eabecd835ffeacd8cb2e9bf0e23d5382d023a8`
 - `mtd3_factory.bin` (`== mtd4_factory2.bin`): `b4d18121ef53f0d49ab60797efaf6e9c861b5d9a4484a2de1b42901c94f49c63`
 - `sysupgrade_config_backup.tar.gz`: `70024b30cb00a2ef9fbcf827aafa33cd30167fdc1c00aa18a32f2e1f7129963b`
+- `sysupgrade_config_backup_pre_25.12.7.tar.gz` (`19K`): `4465fc2253a8559e98d7555a9b2e546db4490170846b5e0cdfaeb34488083791`
+
+## 8. Recovery, Upgrade & Rollback Quick Reference
+- **Bootloader write path:** `mtd0` is read-only (`flags=0x0`) in Linux DT — bootloader updates and rollbacks run from U-Boot over UART (`115200 8N1` via `h61` `.107` `/dev/ttyUSB0`).
+- **Bootcount guard:** `bootcount=0`, `bootlimit=3`, `upgrade_available=0` (`CONFIG_BOOTCOUNT_ENV=y` performs zero NAND writes on normal boots; set `upgrade_available=1` only for guarded test boots so 3 failed boots fall back to `altbootcmd` → `run recovery`).
+- **Hardware buttons at boot:** Hold **Reset** (`GPIO 16`, active-low) → TFTP recovery (`ax53u-recovery.bin`); hold **WPS** (`GPIO 15`, active-low) → `bootmenu 10`.
+- **Rescue without a TFTP server:** Run `run tftp_rescue` (`tftpsrv 0x83000000` listening on `192.168.1.78:69` for UDP WRQ push), or `ax53uload` (`0`=TFTP, `1`=Xmodem, `2`=Ymodem, `3`=Kermit, `4`=S-Record).
+- **Stock `2018.09` rollback:** TFTP-load `/home/zero/asus_rt_ax53u_nand_backup_20261229/mtd0_u-boot.bin` (`e0c84c42ede5e0701e0d6368e6eabecd835ffeacd8cb2e9bf0e23d5382d023a8`), verify RAM SHA-256, flash via `ax53uuboot`, and run `eraseenv` (stock `mtd1` was all `0xFF`).
+- **Routine OpenWrt upgrades:** `owut download` → `sysupgrade -T /tmp/firmware.bin` → verify kernel uImage (`magic=0x27051956`, `load=ep=0x80001000`, `size <= 4 MiB`) → `sysupgrade -v /tmp/firmware.bin`.

@@ -1,6 +1,6 @@
 # ASUS RT-AX53U LEDs (`ax53u-leds`) & Forced 19:00–07:00 IST Blackout
 
-Zero-kernel-patch, sysupgrade-independent userspace LED controller installed live on `192.168.1.78` (OpenWrt `25.12.6`, `ramips/mt7621`). Source is under [openwrt/ax53u-leds/](file:///c:/Users/Sanjay/Documents/AI%20Projects/Asus%20RT%20AX%2053u/openwrt/ax53u-leds/).
+Zero-kernel-patch, sysupgrade-independent userspace LED controller installed live on `192.168.1.78` (OpenWrt `25.12.7`, `ramips/mt7621`, upgraded from `25.12.6`). Source is under [openwrt/ax53u-leds/](file:///c:/Users/Sanjay/Documents/AI%20Projects/Asus%20RT%20AX%2053u/openwrt/ax53u-leds/).
 
 ## 1. Complete Hardware LED Matrix
 
@@ -77,3 +77,4 @@ Binary details: `15,024 B` stripped MIPS32-LE, dynamically linked solely against
 - Write/readback cycle on unconnected `wan` (`NO-CARRIER`): `on` (`0xc040/0x0000`) → `blink` (`0xc000/0x0200`) → `off` (`0xc000/0x0000`) → `link_only` (`0xc007/0x0000`) → `hw` (`0xc007/0x003f`).
 - `procd` reload trigger verified for both `ax53u_leds` and `system` (`1000 ms` debounce).
 - Live blackout verified at `06:52 IST` (`01:22 UTC`): `night_blackout=on`, `stealth=on`, all 4 Ethernet PHYs `mode=off` (`0xc000/0x0000`), and all 4 sysfs LEDs `trigger=none`, `brightness=0` despite `ax53u_leds.main.mode='hw'`.
+- Live `owut`/`sysupgrade` survival verified (`25.12.6` → `25.12.7`, `r33553-be3d18fc70`, Linux `6.12.122`): all **9** preserved files survived intact, `ubus call file exec` JSON OK, `procd` triggers active (`ax53u_leds` + `system`), `crond` active (`0,30 * * * * /usr/sbin/ax53u-led apply`), NTP hotplug auto-restored daytime `hw` mode, and post-upgrade `wan` test toggled `on` (`0xc040/0x0000`) → `hw` (`0xc007/0x003f`) → `apply` cleanly.
